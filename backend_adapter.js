@@ -383,6 +383,17 @@ async function claimJobOnSupabase(job) {
     if (res.status === 409) {
       return { ok: false, conflict: true, reason: "conflict" };
     }
+    if (!res.ok && res.status !== 404) {
+      // The RPC answered. Its decision stands: no direct PATCH behind its back
+      // (that would skip its busy-Pro and radius checks). MIG-0039 client duty:
+      // P0002 "job not claimable" (PostgREST HTTP 500) — taken, gone, or posted
+      // by this account — and a 403 refusal mean "no longer available".
+      let err = null;
+      try { err = await res.json(); } catch (e) { err = null; }
+      const code = err && typeof err === "object" ? err.code : null;
+      if (code === "P0002" || res.status === 403) return { ok: false, reason: "already_claimed" };
+      return { ok: false, reason: "claim_failed:" + res.status };
+    }
     if (res.ok) {
       // Slice 5: Prefer return=representation. A 2xx with no claimed row is not success.
       let rows = [];
@@ -405,9 +416,10 @@ async function claimJobOnSupabase(job) {
       }
       return { ok: false, reason: "already_claimed" };
     }
-    // If the RPC isn't present (404/400) or unauthorized, fall back to direct update path
+    // Only a missing RPC (404) falls back to the direct update path below.
   } catch (e) {
-    // Network error — fall through to direct update attempt
+    // Network error: the claim didn't happen. Never retried as a direct PATCH.
+    return { ok: false, reason: "network" };
   }
   // Fallback: direct optimistic UPDATE on posted+unclaimed rows
   try {
@@ -661,6 +673,17 @@ async function patchJobArrivedOnSupabase(job) {
 // diagnosing only from arrived. in_progress from arrived (fixed service),
 // diagnosing, or materials_approved (receipt submitted — SQL 0015).
 // en_route is intentionally absent — that hop is refused.
+// A job write the server refused on purpose (the 0026 / 0028 / 0029 / 0039
+// triggers raise SQLSTATE 42501 → PostgREST HTTP 403). It is final: the app
+// says why and re-reads the job instead of asking the Pro to try again.
+// -> { refused: true, message } or null for any other failure.
+function havenJobWriteRefusal(status, text) {
+  if (status !== 403) return null;
+  let message = null;
+  try { const b = JSON.parse(text || ""); if (b && typeof b.message === "string" && b.message.trim()) message = b.message.trim(); } catch (e) { message = null; }
+  return { refused: true, message };
+}
+
 const WORK_STATUS_FROM = {
   diagnosing: ["arrived"],
   in_progress: ["arrived", "diagnosing", "materials_approved"],
@@ -708,6 +731,8 @@ async function patchJobWorkStatusOnSupabase(job, toStatus, extraFields) {
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       console.warn(`Supabase ${toStatus} PATCH failed`, res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: `update_failed:${res.status}:${text}` };
     }
     let rows = [];
@@ -762,6 +787,8 @@ async function patchJobCompleteOnSupabase(job) {
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       console.warn("Supabase complete PATCH failed", res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: `update_failed:${res.status}:${text}` };
     }
     let rows = [];
@@ -819,7 +846,10 @@ async function bestEffortPatchMaterialsRequested(job, cleanItems, totalCost) {
       body: JSON.stringify(body),
     });
     if (!res.ok) {
-      console.warn("Supabase materials request PATCH failed", res.status, await res.text());
+      const text = await res.text().catch(() => "");
+      console.warn("Supabase materials request PATCH failed", res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: "update_failed" };
     }
     let rows = [];
