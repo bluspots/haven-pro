@@ -2,16 +2,19 @@
 "use strict";
 
 /**
- * Live location while Driving to Job (Pro): pro_update_live_location (0032).
- * Founder approved 2026-11-06 (draft). Covers the brief's list:
- *  1. After a claim to en_route: one POST to /rest/v1/rpc/pro_update_live_location with
- *     { p_job_id, p_lat, p_lng } (+ optional p_captured_at) in the JSON body. Never GET,
- *     never coordinates on any URL.
+ * Live location while Driving to Job (Pro): pro_update_live_location (0032 + 0037 sessions).
+ * Founder approved 2026-11-06 (draft); 0037 decisions 2026-11-12, directive 2026-11-28.
+ * Covers the brief's list:
+ *  1. After a claim to en_route: start, then one POST to /rest/v1/rpc/pro_update_live_location
+ *     with { p_job_id, p_session_id, p_lat, p_lng } (+ optional p_captured_at) in the JSON
+ *     body. Never GET, never coordinates on any URL, never the 4-argument shape.
+ *     A restored en_route job (relaunch) never starts: the Pro taps Resume.
  *  2. No session → no call.
  *  3. Board / unassigned / SIM jobs → no call.
  *  4. Any status other than en_route → no call; a running session stops.
- *  5. rate_limited → continues after the wait; tracking_not_active / not_found /
- *     not_authenticated / invalid_point / 401 / 403 / other 4xx → stops at once.
+ *  5. rate_limited → continues after the wait; invalid_point → that fix is dropped, the
+ *     session continues; session_stopped (and the 30-min expiry) → stops, Resume offered;
+ *     tracking_not_active / not_found / not_authenticated / 401 / 403 / other 4xx → stops at once.
  *     Founder-locked retry rule (2026-11-06): thrown fetch, 5xx, 408 and a malformed
  *     success body keep the session and retry after 10 s, 20 s, then 30 s (staying at
  *     30 s); an ok resets to the normal cadence; a retry sends only the latest fix.
@@ -23,7 +26,8 @@
  *  6. A (0, 0) fix and a fix worse than ~100 m are not sent.
  *  7. Never the operating-area save, never jobs.lat / jobs.lng, never localStorage.
  *  8. The locked notice text on an en_route job screen.
- *  9. Sign-out stops sending.
+ *  9. Sign-out stops sending and calls pro_stop_live_location({}) first.
+ * 11. Stop sharing → pro_stop_live_location({p_job_id}); Resume → pro_resume_live_location.
  * 10. Destination RPC, map flag, arrival gate and board privacy stay green (their own
  *     suites run in `npm run verify`; the shipped-file checks here re-assert the basics).
  *
@@ -44,6 +48,11 @@ const DEST = { lat: 28.538336, lng: -81.379234 };            // destination fixt
 const NEAR = { lat: 28.538836, lng: -81.379234 };            // ~55 m north of it
 const FAR = { lat: 28.548336, lng: -81.379234 };             // ~1.1 km north of it
 const LIVE_PATH = "/rest/v1/rpc/pro_update_live_location";
+const START_PATH = "/rest/v1/rpc/pro_start_live_location";
+const RESUME_PATH = "/rest/v1/rpc/pro_resume_live_location";
+const STOP_PATH = "/rest/v1/rpc/pro_stop_live_location";
+const SID = "51515151-2222-4333-8444-0000000000b6";
+const SID2 = "52525252-2222-4333-8444-0000000000b6";
 const NOTICE = "Sharing your location with this customer until you arrive.";
 
 let pass = 0;
@@ -285,23 +294,23 @@ async function adapterChecks() {
   {
     const hits = [];
     const { api, store } = loadAdapter(async (url, init) => { hits.push({ url: String(url), init }); return json(200, { ok: true, received_at: "2026-11-06T18:00:01Z" }); }, true);
-    const r = await api.sendProLiveLocation(JOB, fix);
+    const r = await api.sendProLiveLocation(JOB, SID, fix);
     const h = hits[0];
     const body = JSON.parse(h.init.body);
     ok(r.state === "ok" && hits.length === 1, "1. ok:true → one call, ok");
     ok(h.init.method === "POST" && new URL(h.url).pathname === LIVE_PATH && !new URL(h.url).search, "1. POST to /rest/v1/rpc/pro_update_live_location with no query string");
-    ok(Object.keys(body).sort().join() === "p_captured_at,p_job_id,p_lat,p_lng" && body.p_job_id === JOB && body.p_lat === NEAR.lat && body.p_lng === NEAR.lng, "1. the point travels only in the JSON body { p_job_id, p_lat, p_lng, p_captured_at }");
+    ok(Object.keys(body).sort().join() === "p_captured_at,p_job_id,p_lat,p_lng,p_session_id" && body.p_job_id === JOB && body.p_session_id === SID && body.p_lat === NEAR.lat && body.p_lng === NEAR.lng, "1. the point travels only in the JSON body { p_job_id, p_session_id, p_lat, p_lng, p_captured_at }");
     ok(body.p_captured_at === "2026-11-06T18:00:00.000Z", "1. p_captured_at is the device fix time as UTC ISO");
     ok(!hasCoord(h.url), "1. no coordinates on the URL");
     ok(h.init.headers.apikey && /^Bearer tok$/.test(h.init.headers.Authorization) && h.init.headers["Content-Type"] === "application/json" && h.init.headers.Accept === "application/json", "anon apikey + session JWT, JSON headers");
     ok(!Object.values(store).some(hasCoord), "7. nothing is written to localStorage");
-    const r2 = await api.sendProLiveLocation(JOB, { lat: NEAR.lat, lng: NEAR.lng, capturedAt: null });
+    const r2 = await api.sendProLiveLocation(JOB, SID, { lat: NEAR.lat, lng: NEAR.lng, capturedAt: null });
     ok(r2.state === "ok" && !("p_captured_at" in JSON.parse(hits[1].init.body)), "p_captured_at is left out when the device gave no time");
   }
   {
     let called = 0;
     const { api } = loadAdapter(async () => { called++; return json(200, { ok: true }); }, false);
-    const r = await api.sendProLiveLocation(JOB, fix);
+    const r = await api.sendProLiveLocation(JOB, SID, fix);
     ok(called === 0 && r.state === "stop" && r.error === "not_authenticated", "2. no session → no call, session stops");
   }
   for (const [label, resp, want] of [
@@ -309,7 +318,9 @@ async function adapterChecks() {
     ["tracking_not_active", () => json(200, { ok: false, error: "tracking_not_active" }), r => r.state === "stop" && r.error === "tracking_not_active"],
     ["not_found", () => json(200, { ok: false, error: "not_found" }), r => r.state === "stop" && r.error === "not_found"],
     ["not_authenticated", () => json(200, { ok: false, error: "not_authenticated" }), r => r.state === "stop" && r.error === "not_authenticated"],
-    ["invalid_point", () => json(200, { ok: false, error: "invalid_point" }), r => r.state === "stop" && r.error === "invalid_point"],
+    ["invalid_point", () => json(200, { ok: false, error: "invalid_point" }), r => r.state === "skip"],
+    ["session_stopped", () => json(200, { ok: false, error: "session_stopped" }), r => r.state === "stop" && r.error === "session_stopped"],
+    ["session_stopped expired", () => json(200, { ok: false, error: "session_stopped", reason: "expired" }), r => r.state === "stop" && r.error === "session_stopped" && r.reason === "expired"],
     ["401", () => json(401, {}), r => r.state === "stop" && r.error === "not_authenticated"],
     ["403", () => json(403, {}), r => r.state === "stop" && r.error === "not_authenticated"],
     ["400", () => json(400, {}), r => r.state === "stop"],
@@ -328,7 +339,7 @@ async function adapterChecks() {
   ]) {
     const { api } = loadAdapter(async () => resp(), true);
     const retry = /^(5\d\d|408|network|malformed)/.test(label);
-    ok(want(await api.sendProLiveLocation(JOB, fix)), "5. " + label + " → " + (label === "rate_limited" || label === "429" ? "wait and continue" : retry ? "keep the session, retry with backoff" : "stop"));
+    ok(want(await api.sendProLiveLocation(JOB, SID, fix)), "5. " + label + " → " + (label === "rate_limited" || label === "429" ? "wait and continue" : label === "invalid_point" ? "drop that fix, keep the session" : retry ? "keep the session, retry with backoff" : "stop"));
   }
 }
 
@@ -390,6 +401,9 @@ async function renderApp(opts) {
     if (url.includes("/rpc/is_qa_tester")) return json(200, false);
     if (url.includes("/rest/v1/profiles")) return json(200, [profileRow()]);
     if (url.includes(LIVE_PATH)) return opts.live(calls.filter(c => c.url.includes(LIVE_PATH)).length);
+    if (url.includes(START_PATH)) return opts.start ? opts.start(calls.filter(c => c.url.includes(START_PATH)).length) : json(200, { ok: true, session_id: SID, started_at: new Date().toISOString() });
+    if (url.includes(RESUME_PATH)) return opts.resume ? opts.resume(calls.filter(c => c.url.includes(RESUME_PATH)).length) : json(200, { ok: true, session_id: SID2, started_at: new Date().toISOString() });
+    if (url.includes(STOP_PATH)) { state.stopsBeforeSignOut = state.session ? (state.stopsBeforeSignOut || 0) + 1 : state.stopsBeforeSignOut; return json(200, { ok: true, stopped: true }); }
     if (url.includes("/rpc/get_assigned_job_destination")) return json(200, DEST_OK);
     if (url.includes("/rpc/jobs_posted_within_radius")) return json(200, opts.board ? [boardRow()] : []);
     if (url.includes("/rpc/pro_claim_job")) { state.rows = [activeRow()]; return json(200, [{ id: JOB, status: "en_route", pro_id: PRO_ID, city_label: "Orlando" }]); }
@@ -406,7 +420,7 @@ async function renderApp(opts) {
     async getSession() { return { data: { session: state.session }, error: null }; },
     async getUser() { return { data: { user: state.session && state.session.user }, error: null }; },
     onAuthStateChange() { return { data: { subscription: { unsubscribe() {} } } }; },
-    async signOut() { state.session = null; return { error: null }; },
+    async signOut() { state.stopCallsAtSignOut = calls.filter(c => c.url.includes(STOP_PATH)).length; state.session = null; return { error: null }; },
   } }; } };
   const ReactDOM = Object.assign({}, ReactDOMLegacy, ReactDOMClient);
   window.React = React; window.ReactDOM = ReactDOM;
@@ -425,6 +439,16 @@ function clickText(w, re) {
 }
 const button = (w, label, inDialog) => Array.from(w.document.querySelectorAll("button")).find(b => b.textContent.trim() === label && (inDialog === undefined || !!b.closest('[role="dialog"]') === inDialog));
 const liveCalls = calls => calls.filter(c => c.url.includes(LIVE_PATH));
+const rpcCalls = (calls, p) => calls.filter(c => c.url.includes(p));
+// A restored en_route job (relaunch / sign-in) has no session: open it and tap Resume.
+async function openJobAndResume(app) {
+  const w = app.window;
+  await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
+  clickText(w, /My Jobs$/); await sleep(150);
+  clickText(w, /Fix leaking faucet/); await sleep(200);
+  await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-resume"]'), "Resume button");
+  w.document.querySelector('[data-testid="live-share-resume"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+}
 const notice = w => w.document.querySelector('[data-testid="live-share-notice"]');
 const noticeText = w => Array.from(notice(w).querySelectorAll('span:not([aria-hidden="true"])')).map(x => x.textContent).join("").trim();
 // rate_limited with a 0.2 s wait makes the app retry quickly, so "still sending"
@@ -443,37 +467,46 @@ function noLeaks(app, label) {
 }
 
 async function appChecks() {
-  console.log("App: claim from the board → sending starts:");
+  console.log("App: claim from the board → start → sending:");
   {
     const app = await renderApp({ board: true, live: () => json(200, { ok: true, received_at: new Date().toISOString() }) });
     const w = app.window;
     await waitFor(w, x => leaf(x).includes("Fix leaking faucet"), "board job");
-    ok(liveCalls(app.calls).length === 0, "3. a board (unassigned) job never sends");
+    ok(liveCalls(app.calls).length === 0 && rpcCalls(app.calls, START_PATH).length === 0, "3. a board (unassigned) job never starts or sends");
     button(w, "Accept Job").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
     await waitFor(w, () => liveCalls(app.calls).length >= 1, "first live send after the claim");
     await sleep(150);
+    const st = rpcCalls(app.calls, START_PATH);
+    ok(st.length === 1 && st[0].method === "POST" && JSON.parse(st[0].body).p_job_id === JOB && rpcCalls(app.calls, RESUME_PATH).length === 0, "1. Driving to Job on this device: one pro_start_live_location({p_job_id}), no resume");
     const c = liveCalls(app.calls)[0];
     const body = JSON.parse(c.body);
-    ok(liveCalls(app.calls).length === 1 && c.method === "POST" && new URL(c.url).pathname === LIVE_PATH && !new URL(c.url).search, "1. after the claim: one POST to pro_update_live_location, no query string");
-    ok(body.p_job_id === JOB && body.p_lat === NEAR.lat && body.p_lng === NEAR.lng && typeof body.p_captured_at === "string", "1. the device point is in the JSON body with the job id and fix time");
+    ok(liveCalls(app.calls).length === 1 && c.method === "POST" && new URL(c.url).pathname === LIVE_PATH && !new URL(c.url).search, "1. after the start: one POST to pro_update_live_location, no query string");
+    ok(body.p_job_id === JOB && body.p_session_id === SID && body.p_lat === NEAR.lat && body.p_lng === NEAR.lng && typeof body.p_captured_at === "string", "1. the device point is in the JSON body with the job id, the session id and fix time");
+    ok(app.calls.indexOf(st[0]) < app.calls.indexOf(c), "1. start comes before the first update");
     ok(app.geo.watchers.size === 1, "one location watch (the existing one), not a second");
     noLeaks(app, "claim");
     w.close();
   }
 
-  console.log("App: restored en_route job, notice, arrival stops sending:");
+  console.log("App: restored en_route job (relaunch): no automatic start; Resume; notice; arrival stops sending:");
   {
     const app = await renderApp({ rows: [activeRow()], at: NEAR, live: fastRateLimited });
     const w = app.window;
     await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
-    await waitFor(w, () => liveCalls(app.calls).length >= 3, "sending on rehydrate");
-    ok(true, "a rehydrated backend job that is en_route sends");
-    ok(true, "5. rate_limited keeps the session going in the app (several attempts after waits)");
+    await sleep(800);
+    ok(liveCalls(app.calls).length === 0 && rpcCalls(app.calls, START_PATH).length === 0 && rpcCalls(app.calls, RESUME_PATH).length === 0, "0037: a restored en_route job with no stored session never starts, resumes or sends by itself");
     clickText(w, /My Jobs$/); await sleep(150);
     clickText(w, /Fix leaking faucet/); await sleep(200);
-    await waitFor(w, x => !!notice(x), "notice");
-    ok(noticeText(w) === NOTICE && notice(w).getAttribute("data-live-state") === "sharing", "8. the en_route job screen shows exactly: " + NOTICE);
-    ok(!notice(w).querySelector("button,input,[role=switch]"), "8. a notice, not a switch");
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "off", "off notice");
+    ok(!!w.document.querySelector('[data-testid="live-share-resume"]') && w.document.querySelector('[data-testid="live-share-resume"]').textContent.trim() === "Resume location sharing", "0037: the Pro sees “Resume location sharing”");
+    w.document.querySelector('[data-testid="live-share-resume"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+    await waitFor(w, () => liveCalls(app.calls).length >= 3, "sending after Resume");
+    ok(rpcCalls(app.calls, RESUME_PATH).length === 1 && rpcCalls(app.calls, START_PATH).length === 0 && liveCalls(app.calls).every(c => JSON.parse(c.body).p_session_id === SID2), "0037: Resume → pro_resume_live_location only; every update uses the new session id");
+    ok(true, "5. rate_limited keeps the session going in the app (several attempts after waits)");
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "sharing", "sharing notice");
+    ok(noticeText(w).startsWith(NOTICE) && notice(w).getAttribute("data-live-state") === "sharing", "8. the en_route job screen shows exactly: " + NOTICE);
+    const ctrls = Array.from(notice(w).querySelectorAll("button,input,[role=switch]"));
+    ok(ctrls.length === 1 && ctrls[0].getAttribute("data-testid") === "live-share-stop" && ctrls[0].textContent.trim() === "Stop sharing", "8. a notice with one control: Stop sharing (not a switch)");
     await waitFor(w, x => !!button(x, "I've Arrived"), "arrival unlocked");
     ok(true, "10. the arrival gate still opens near the RPC destination");
     button(w, "I've Arrived").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
@@ -483,6 +516,7 @@ async function appChecks() {
     app.geo.emit(pos(FAR)); await sleep(800);
     ok(liveCalls(app.calls).length === n, "4. after Arrived nothing more is sent");
     ok(app.geo.watchers.size === 0, "4. the location watch ends when no job is en_route");
+    ok(!w.document.querySelector('[data-testid="live-share-resume"]'), "0037: no Resume after Arrived");
     noLeaks(app, "arrival");
     w.close();
   }
@@ -493,29 +527,72 @@ async function appChecks() {
     const w = app.window;
     await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
     await sleep(500);
-    ok(liveCalls(app.calls).length === 0, "4. a restored " + st + " job never sends");
+    ok(liveCalls(app.calls).length === 0 && rpcCalls(app.calls, START_PATH).length === 0, "4. a restored " + st + " job never starts or sends");
     w.close();
   }
 
   console.log("App: stopping responses:");
-  for (const code of ["tracking_not_active", "not_found", "not_authenticated", "invalid_point"]) {
+  for (const [code, wantState, resume] of [["tracking_not_active", "stopped", false], ["not_found", "stopped", false], ["not_authenticated", "stopped", false], ["session_stopped", "off", true]]) {
     const app = await renderApp({ rows: [activeRow()], live: () => json(200, { ok: false, error: code }) });
     const w = app.window;
+    await openJobAndResume(app);
     await waitFor(w, () => liveCalls(app.calls).length >= 1, "first send");
     app.geo.emit(pos(FAR)); await sleep(600); app.geo.emit(pos(NEAR)); await sleep(400);
     ok(liveCalls(app.calls).length === 1, "5. " + code + ": sending stops after the first refusal");
-    clickText(w, /My Jobs$/); await sleep(150);
-    clickText(w, /Fix leaking faucet/); await sleep(200);
-    await waitFor(w, x => !!notice(x), "notice");
-    ok(notice(w).getAttribute("data-live-state") === "stopped" && noticeText(w) !== NOTICE, "5. " + code + ": the screen says the location isn't being shared");
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === wantState, code + " notice");
+    ok(noticeText(w) !== NOTICE && !!w.document.querySelector('[data-testid="live-share-resume"]') === resume, "5. " + code + ": the screen says the location isn't being shared" + (resume ? "; Resume is offered" : "; no Resume"));
+    ok(rpcCalls(app.calls, START_PATH).length === 0 && rpcCalls(app.calls, RESUME_PATH).length === 1, "5. " + code + ": never starts or resumes by itself");
+    w.close();
+  }
+  {
+    const app = await renderApp({ rows: [activeRow()], live: () => json(200, { ok: false, error: "session_stopped", reason: "expired" }) });
+    const w = app.window;
+    await openJobAndResume(app);
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "off" && /30 minutes/.test(noticeText(x)), "expired notice");
+    ok(/no location was sent for 30 minutes/.test(noticeText(w)) && !!w.document.querySelector('[data-testid="live-share-resume"]'), "0037 §6: the 30-minute expiry says so and offers Resume");
+    w.close();
+  }
+  {
+    const app = await renderApp({ rows: [activeRow()], live: n => (n === 1 ? json(200, { ok: false, error: "invalid_point" }) : json(200, { ok: false, error: "rate_limited", retry_after_s: 0.2 })) });
+    const w = app.window;
+    await openJobAndResume(app);
+    await waitFor(w, () => liveCalls(app.calls).length >= 1, "first send");
+    app.geo.emit(pos(FAR));
+    await waitFor(w, () => liveCalls(app.calls).length >= 2, "next fix sent (normal 10 s spacing)", 600);
+    ok(notice(w).getAttribute("data-live-state") === "sharing", "5. invalid_point: that fix is dropped and the session goes on");
     w.close();
   }
   for (const [label, status] of [["401", 401], ["403", 403]]) {
     const app = await renderApp({ rows: [activeRow()], live: () => json(status, {}) });
     const w = app.window;
+    await openJobAndResume(app);
     await waitFor(w, () => liveCalls(app.calls).length >= 1, "first send");
     app.geo.emit(pos(FAR)); await sleep(600);
     ok(liveCalls(app.calls).length === 1, "5. " + label + ": sending stops");
+    w.close();
+  }
+
+  console.log("App: Stop sharing and Resume:");
+  {
+    const app = await renderApp({ rows: [activeRow()], live: fastRateLimited });
+    const w = app.window;
+    await openJobAndResume(app);
+    await waitFor(w, () => liveCalls(app.calls).length >= 2, "sending");
+    await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-stop"]'), "Stop sharing");
+    w.document.querySelector('[data-testid="live-share-stop"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+    await waitFor(w, () => rpcCalls(app.calls, STOP_PATH).length >= 1, "stop RPC");
+    const stop = rpcCalls(app.calls, STOP_PATH)[0];
+    ok(stop.method === "POST" && JSON.parse(stop.body).p_job_id === JOB, "11. Stop sharing → pro_stop_live_location({p_job_id})");
+    await sleep(100);
+    const n = liveCalls(app.calls).length;
+    app.geo.emit(pos(FAR)); await sleep(900);
+    ok(liveCalls(app.calls).length === n, "11. after Stop sharing nothing more is sent");
+    ok(notice(w).getAttribute("data-live-state") === "off" && !!w.document.querySelector('[data-testid="live-share-resume"]'), "11. the Pro sees Resume");
+    ok(app.geo.watchers.size === 1, "11. the foreground watch stays for the I've Arrived check");
+    w.document.querySelector('[data-testid="live-share-resume"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+    app.geo.emit(pos(NEAR));
+    await waitFor(w, () => liveCalls(app.calls).length > n, "sending again after Resume");
+    ok(rpcCalls(app.calls, RESUME_PATH).length === 2 && rpcCalls(app.calls, START_PATH).length === 0, "11. Resume → pro_resume_live_location (never start)");
     w.close();
   }
 
@@ -527,8 +604,8 @@ async function appChecks() {
     clickText(w, /My Jobs$/); await sleep(150);
     clickText(w, /Fix leaking faucet/); await sleep(300);
     await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "no-permission", "no-permission notice");
-    ok(liveCalls(app.calls).length === 0, "no location permission → no call, no invented point");
-    ok(/doesn't have location permission/.test(noticeText(w)) && noticeText(w) !== NOTICE, "an honest line that the location isn't being shared without permission");
+    ok(liveCalls(app.calls).length === 0 && rpcCalls(app.calls, START_PATH).length === 0 && rpcCalls(app.calls, RESUME_PATH).length === 0, "no location permission → no call, no invented point");
+    ok(/doesn't have location permission/.test(noticeText(w)) && noticeText(w) !== NOTICE && !w.document.querySelector('[data-testid="live-share-resume"]'), "an honest line that the location isn't being shared without permission (no Resume yet)");
     w.close();
   }
 
@@ -536,23 +613,27 @@ async function appChecks() {
   {
     const app = await renderApp({ rows: [activeRow()], live: fastRateLimited });
     const w = app.window;
+    await openJobAndResume(app);
     await waitFor(w, () => liveCalls(app.calls).length >= 3, "sending a cached fix repeatedly");
-    clickText(w, /My Jobs$/); await sleep(150);
-    clickText(w, /Fix leaking faucet/); await sleep(200);
     await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "sharing", "sharing notice");
     app.geo.fail(1); // PERMISSION_DENIED from the running watch
     await sleep(60);
     const n = liveCalls(app.calls).length;
     await sleep(1000);
     ok(liveCalls(app.calls).length === n, "Fix 1: after a revoke, the cached fix is not sent again (sender stopped at once)");
+    ok(rpcCalls(app.calls, STOP_PATH).length === 1 && JSON.parse(rpcCalls(app.calls, STOP_PATH)[0].body).p_job_id === JOB, "0037: a revoke ends the session: pro_stop_live_location({p_job_id})");
     ok(notice(w).getAttribute("data-live-state") === "no-permission" && /doesn't have location permission/.test(noticeText(w)), "Fix 1: the no-permission notice shows once sending has stopped");
     ok(app.geo.watchers.size === 0, "V5: a permission denial ends the watch itself (no lingering native watcher / notification)");
     // Permission granted again in Settings; the Pro comes back to the app → the watch re-arms.
     w.document.dispatchEvent(new w.Event("visibilitychange"));
     await waitFor(w, () => app.geo.watchers.size === 1, "watch re-armed on return");
+    app.geo.emit(pos(NEAR)); await sleep(900);
+    ok(liveCalls(app.calls).length === n && rpcCalls(app.calls, RESUME_PATH).length === 1 && rpcCalls(app.calls, START_PATH).length === 0, "0037: permission returning never restarts sharing by itself");
+    await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-resume"]'), "Resume after permission returns");
+    w.document.querySelector('[data-testid="live-share-resume"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
     app.geo.emit(pos(NEAR));
-    await waitFor(w, () => liveCalls(app.calls).length > n, "sharing resumes with permission");
-    ok(notice(w).getAttribute("data-live-state") === "sharing", "with permission back and the job still en_route, sharing resumes");
+    await waitFor(w, () => liveCalls(app.calls).length > n, "sharing resumes after the tap");
+    ok(notice(w).getAttribute("data-live-state") === "sharing" && rpcCalls(app.calls, RESUME_PATH).length === 2, "with permission back, only the Resume tap turns sharing back on");
     noLeaks(app, "revoke");
     w.close();
   }
@@ -561,6 +642,7 @@ async function appChecks() {
   {
     const app = await renderApp({ rows: [activeRow()], live: fastRateLimited });
     const w = app.window;
+    await openJobAndResume(app);
     await waitFor(w, () => liveCalls(app.calls).length >= 2, "sending");
     clickText(w, /^Profile$/); await sleep(80);
     await waitFor(w, x => !!button(x, "Sign Out", false), "Sign Out");
@@ -570,6 +652,8 @@ async function appChecks() {
     await waitFor(w, () => !app.state.session, "signed out");
     await sleep(400);
     const n = liveCalls(app.calls).length;
+    const stops = rpcCalls(app.calls, STOP_PATH);
+    ok(stops.length === 1 && stops[0].body === "{}" && app.state.stopCallsAtSignOut === 1, "9. sign-out calls pro_stop_live_location({}) before signOut()");
     ok(app.geo.watchers.size === 0 && app.geo.cleared >= 1, "Fix 2: sign-out ends the location watch (clearWatch)");
     app.geo.emitAll(pos(FAR)); await sleep(800);
     ok(liveCalls(app.calls).length === n, "9. after sign-out nothing more is sent");
@@ -584,7 +668,7 @@ function shippedChecks() {
   const app = read("home_services_pro_app.jsx");
   for (const f of ["index.html", "prototype-pro.html"]) {
     const html = read(f);
-    ok(html.includes("rpc/pro_update_live_location") && html.includes(NOTICE), f + ": includes the live-location sender and the notice");
+    ok(html.includes("rest/v1/rpc/${name}") && ["pro_update_live_location", "pro_start_live_location", "pro_resume_live_location", "pro_stop_live_location"].every(n => html.includes('"' + n + '"')) && html.includes(NOTICE), f + ": includes the 0037 live-location calls and the notice");
     ok(/const HAVEN_ASSIGNED_JOB_MAP_ENABLED = true;/.test(html) && /rpc\/get_assigned_job_destination/.test(html), "10. " + f + ": map flag still on, destination still via its RPC");
     ok(!/sb_secret_[A-Za-z0-9]|"role"\s*:\s*"service_role"|sk\.eyJ/.test(html), f + ": no secret key value");
   }
@@ -598,12 +682,12 @@ function shippedChecks() {
   ok(!/navigator\.geolocation/.test(app), "the app reaches location only through havenLocationApi()");
   ok(/try \{ endLocationWatch\(\); \} catch \(e\) \{\}/.test(app) && /const hasEnRouteJob = activeJobs\.some\(j => j\.status === "en_route"\);/.test(app) && /if \(!signedInId \|\| locationDenied \|\| !hasEnRouteJob \|\| !geo\) return;/.test(app), "Fix 2: no watch while signed out; sign-out ends it directly");
   ok(/enableHighAccuracy: true/.test(app), "high accuracy stays on");
-  ok(/try \{ stopLiveSharing\(\); \} catch \(e\) \{\}\n    try \{ endLocationWatch\(\); \} catch \(e\) \{\}\n    try \{ if \(sender && typeof sender\.idle === "function"\) await sender\.idle\(3000\); \} catch \(e\) \{\}\n    let result;\n    try \{\n      result = await havenAuthSignOut\(\);/.test(app), "9. sign-out: stop sending, end the watch, settle the in-flight send (≤3 s), then sign out");
+  ok(/try \{ stopLiveSharing\(\); \} catch \(e\) \{\}\n    try \{ endLocationWatch\(\); \} catch \(e\) \{\}\n    try \{ if \(sender && typeof sender\.idle === "function"\) await sender\.idle\(3000\); \} catch \(e\) \{\}\n    try \{ await liveSessionRef\.current\.signOut\(\); \} catch \(e\) \{\}\n    let result;\n    try \{\n      result = await havenAuthSignOut\(\);/.test(app), "9. sign-out: stop sending, end the watch, settle the in-flight send (≤3 s), stop({}) + delete the ids, then sign out");
   const stripComments = t => t.replace(/\/\/[^\n]*/g, "");
   const live = stripComments(read("pro_live_location.js")) + read("backend_adapter.js").slice(read("backend_adapter.js").indexOf("async function sendProLiveLocation"), read("backend_adapter.js").indexOf("// Read the assigned job's current status.")).replace(/\/\/[^\n]*/g, "");
   ok(!/console\.|localStorage/.test(live), "the sender never logs and never touches localStorage");
   ok(!/operating|setOperating|jobs\?|"lat"|"lng"/.test(live), "7. the sender never names the operating area or the jobs table");
-  ok(/"pro_maps\.js" "pro_live_location\.js" "pro_native_location\.js" "\$SRC"/.test(read("build-pro.sh")), "pro_live_location.js (and the native location source) are part of the build");
+  ok(/"pro_maps\.js" "pro_live_location\.js" "pro_live_session\.js" "pro_native_location\.js" "\$SRC"/.test(read("build-pro.sh")), "pro_live_location.js, pro_live_session.js (and the native location source) are part of the build");
 }
 
 (async () => {

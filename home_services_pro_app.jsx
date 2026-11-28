@@ -887,15 +887,17 @@ export default function HavenProApp() {
     if (signOutInFlight.current || authBusy || !authSession) return;
     signOutInFlight.current = true;
     setAuthBusy(true);
-    // Sign-out order (Quagon review): (1) stop the live sender, (2) end the
-    // location watch (native session included), (3) let a send already on its
-    // way finish (3 s at most), (4) [no stop-sharing RPC: founder 2026-11-11,
-    // the Customer sees "paused" after 5 min], (5) sign out. Steps 1–3 never
-    // block sign-out.
+    // Sign-out order (Quagon review + 0037 contract §2): (1) stop the live
+    // sender, (2) end the location watch (native session included), (3) let a
+    // send already on its way finish (3 s at most), (4) delete this Pro's stored
+    // session ids and call pro_stop_live_location({}) (about 3 s, one retry), so
+    // the Customer's point goes at once, (5) sign out. Steps 1–4 never block
+    // sign-out.
     const sender = liveSenderRef.current;
     try { stopLiveSharing(); } catch (e) {}
     try { endLocationWatch(); } catch (e) {}
     try { if (sender && typeof sender.idle === "function") await sender.idle(3000); } catch (e) {}
+    try { await liveSessionRef.current.signOut(); } catch (e) {}
     let result;
     try {
       result = await havenAuthSignOut();
@@ -1290,6 +1292,8 @@ export default function HavenProApp() {
       setAccountStatus("signed_in");
     }
   }
+  const reloadActiveJobsRef = useRef(null);
+  reloadActiveJobsRef.current = reloadActiveJobs; // 0037 not_found: refetch the job
   useEffect(() => {
     if (getSupabaseConfig() && authSession && authSession.id) {
       reloadActiveJobs();
@@ -1601,45 +1605,71 @@ export default function HavenProApp() {
   // through pro_update_live_location and kept nowhere else.
   const liveSenderRef = useRef(null);
   const lastPositionRef = useRef(null); // latest device fix, memory only; dropped on deny / watch end / sign-out
-  const liveStoppedJobRef = useRef(null); // job id whose sharing the server ended
-  const [liveStoppedJobId, setLiveStoppedJobId] = useState(null); // same, for the watch below
   const [liveRestartTick, setLiveRestartTick] = useState(0); // bumped when a sign-out failed
+  // 0037 sharing sessions (pro_live_session.js): start only after this device's
+  // Driving to Job, resume only from the Resume tap, a restart continues a stored
+  // session (Keychain / Keystore in the native app, memory in the browser).
+  const [liveSession, setLiveSession] = useState({ jobId: null, phase: "idle", reason: null });
+  const liveSessionRef = useRef(null);
+  if (liveSessionRef.current == null) {
+    liveSessionRef.current = havenCreateLiveSessionController({
+      store: havenCreateLiveSessionStore(havenIsNativeApp() ? havenNativePlugin("SecureStorage") : null),
+      start: proStartLiveLocation,
+      resume: proResumeLiveLocation,
+      stop: proStopLiveLocation,
+      onChange: snap => setLiveSession(snap),
+      onNotFound: () => { if (reloadActiveJobsRef.current) reloadActiveJobsRef.current(); },
+    });
+  }
   const [nativeNotificationsOff, setNativeNotificationsOff] = useState(havenNativeNotificationsAreOff());
   useEffect(() => havenOnNativeNotificationsChange(setNativeNotificationsOff), []);
   const [liveShare, setLiveShare] = useState({ jobId: null, state: "off" }); // off | sharing | stopped
   const [locationDenied, setLocationDenied] = useState(false);
   const liveShareJob = authSession ? activeJobs.find(j => havenLiveShareEligible(j, !!getSupabaseConfig())) : null;
   const liveShareJobId = liveShareJob ? String(liveShareJob.id) : null;
+  const liveUserId = authSession ? (authSession.id || null) : null;
   function stopLiveSharing() {
     if (liveSenderRef.current) { liveSenderRef.current.stop(); liveSenderRef.current = null; }
     setLiveShare({ jobId: null, state: "off" });
   }
+  // The session follows the signed-in Pro and their en-route job. A job that
+  // leaves en_route or is taken away ends its session (the server already did).
   useEffect(() => {
-    if (!liveShareJobId) { liveStoppedJobRef.current = null; setLiveStoppedJobId(null); stopLiveSharing(); return; }
-    if (locationDenied) { stopLiveSharing(); return; } // no permission: nothing is sent
-    if (liveStoppedJobRef.current === liveShareJobId) return; // the server already ended it
-    if (liveSenderRef.current && liveSenderRef.current.jobId === liveShareJobId) return;
+    const ctl = liveSessionRef.current;
+    ctl.setUser(liveUserId);
+    ctl.setJob(liveShareJobId);
+  }, [liveUserId, liveShareJobId, liveRestartTick]);
+  const liveSessionId = liveShareJobId ? liveSessionRef.current.sessionFor(liveShareJobId) : null;
+  // One sender per session id: a resume (new id) gets a new sender.
+  useEffect(() => {
+    if (!liveShareJobId || !liveSessionId || locationDenied) { stopLiveSharing(); return; } // no session or no permission: nothing is sent
+    const cur = liveSenderRef.current;
+    if (cur && cur.jobId === liveShareJobId && cur.sessionId === liveSessionId) return;
     stopLiveSharing();
     if (HAVEN_NATIVE_SPIKE_DIAGNOSTICS) havenDiagReset();
-    const sender = havenCreateLiveSender(liveShareJobId, {
-      send: HAVEN_NATIVE_SPIKE_DIAGNOSTICS ? havenDiagWrapSend(sendProLiveLocation) : sendProLiveLocation,
-      onStop: () => {
-        // A real server refusal: sharing for this job is over. The background
-        // watch ends too (Quagon V2); a foreground-only watch keeps the
-        // "I've Arrived" check working until the job leaves en_route.
-        liveStoppedJobRef.current = liveShareJobId;
-        setLiveStoppedJobId(liveShareJobId);
+    const sid = liveSessionId, jid = liveShareJobId;
+    const send = (jobId, fix) => sendProLiveLocation(jobId, sid, fix);
+    const sender = havenCreateLiveSender(jid, {
+      send: HAVEN_NATIVE_SPIKE_DIAGNOSTICS ? havenDiagWrapSend(send) : send,
+      onStop: (code, res) => {
+        // A real server refusal: this session is over. The session controller
+        // decides whether the Pro sees Resume (session_stopped, expiry) or not
+        // (the job is no longer theirs / en_route). The background watch ends too
+        // (Quagon V2); a foreground-only watch keeps the "I've Arrived" check
+        // working until the job leaves en_route.
         if (liveSenderRef.current === sender) liveSenderRef.current = null;
-        setLiveShare({ jobId: liveShareJobId, state: "stopped" });
+        setLiveShare({ jobId: jid, state: "stopped" });
+        liveSessionRef.current.senderStopped(code, res);
       },
     });
+    sender.sessionId = sid;
     liveSenderRef.current = sender;
-    setLiveShare({ jobId: liveShareJobId, state: "sharing" });
+    setLiveShare({ jobId: jid, state: "sharing" });
     // Start from a fix that arrived just before this session existed (e.g. the fix
     // that showed permission is back), only if it is under 30 s old.
     const last = lastPositionRef.current;
     if (last && typeof last.timestamp === "number" && Date.now() - last.timestamp < 30000) sender.onPosition(last);
-  }, [liveShareJobId, locationDenied, liveRestartTick]);
+  }, [liveShareJobId, liveSessionId, locationDenied, liveRestartTick]);
   useEffect(() => () => { if (liveSenderRef.current) liveSenderRef.current.stop(); }, []);
 
   // Live location — only watched while a job is actually en_route, to gate
@@ -1663,7 +1693,8 @@ export default function HavenProApp() {
   // Background tracking only while this Pro's location is actually being
   // shared for a job: not for a SIM job, not after the server ended sharing,
   // not without permission. Otherwise the watch is foreground-only.
-  const wantBackgroundLocation = !!liveShareJobId && liveStoppedJobId !== liveShareJobId && !locationDenied;
+  const wantBackgroundLocation = !!liveShareJobId && !locationDenied && liveSession.jobId === liveShareJobId
+    && (liveSession.phase === "starting" || liveSession.phase === "resuming" || liveSession.phase === "sharing");
   // After a permission denial the watch stays off until the Pro comes back to
   // the app (they may have changed the setting), so a denied Android plugin
   // can't keep a "Sharing…" notification up (Quagon V5).
@@ -1699,6 +1730,9 @@ export default function HavenProApp() {
           // sender first (drops its cached fix), end the watch itself, then say
           // so. Nothing is sent; the watch comes back when the Pro returns.
           if (liveSenderRef.current) { liveSenderRef.current.stop(); liveSenderRef.current = null; }
+          // 0037: a revoke ends the session (stop RPC, stored id deleted). When
+          // permission returns nothing restarts it: the Pro sees Resume.
+          liveSessionRef.current.stopSharing("permission");
           geo.clearWatch(watchId);
           locationWatchRef.current = null;
           locationGeoRef.current = null;
@@ -1897,6 +1931,8 @@ export default function HavenProApp() {
           return;
         }
         backendClaimed = true;
+        // Driving to Job succeeded on this device: the one automatic start (0037).
+        liveSessionRef.current.claimSucceeded(job.id);
       } finally {
         setAcceptingJobId(null);
       }
@@ -2878,23 +2914,48 @@ export default function HavenProApp() {
   }
 
 
-  // Notice, not a switch: sharing runs until Arrived / the job leaves en_route /
-  // sign-out / the server ends it. Without OS location permission nothing is sent.
+  // Sharing notice (0037). Driving to Job turns sharing on; it runs until
+  // Arrived / the job leaves en_route / sign-out / "Stop sharing" / a revoke /
+  // the server ends it. After a stop, a revoke or an expiry the Pro sees
+  // "Resume location sharing", and only that tap turns it back on. Without OS
+  // location permission nothing is sent.
   function liveShareNotice(job) {
     if (!havenLiveShareEligible(job, !!getSupabaseConfig())) return null;
     const id = String(job.id);
     const noGeo = !havenLocationApi();
-    const text = locationDenied || noGeo ? HAVEN_LIVE_NO_PERMISSION
-      : liveShare.jobId === id && liveShare.state === "stopped" ? HAVEN_LIVE_STOPPED
-      : HAVEN_LIVE_NOTICE;
-    const sharing = text === HAVEN_LIVE_NOTICE;
+    const ls = liveSession.jobId === id ? liveSession : { phase: "checking", reason: null };
+    const senderStopped = liveShare.jobId === id && liveShare.state === "stopped";
+    let state, text;
+    if (locationDenied || noGeo) { state = "no-permission"; text = HAVEN_LIVE_NO_PERMISSION; }
+    else if (ls.phase === "sharing" && !senderStopped) { state = "sharing"; text = HAVEN_LIVE_NOTICE; }
+    else if (ls.phase === "starting" || ls.phase === "resuming" || ls.phase === "checking") { state = "starting"; text = HAVEN_LIVE_STARTING; }
+    else if (ls.phase === "off") {
+      state = "off";
+      text = ls.reason === "expired" ? HAVEN_LIVE_EXPIRED : ls.reason === "resume_failed" ? HAVEN_LIVE_RESUME_FAILED : HAVEN_LIVE_OFF;
+    } else { state = "stopped"; text = HAVEN_LIVE_STOPPED; }
+    const sharing = state === "sharing";
+    // Resume only while the job is still en_route and this Pro's, with permission.
+    const canResume = ls.phase === "off" && !locationDenied && !noGeo;
+    const linkBtn = { border: "none", background: "transparent", padding: "6px 0 0", fontSize: 13, fontWeight: 800, fontFamily: FONT, cursor: "pointer", textDecoration: "underline" };
     const notice = (
-      <div data-testid="live-share-notice" data-live-state={sharing ? "sharing" : (text === HAVEN_LIVE_STOPPED ? "stopped" : "no-permission")} role="status"
-        style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }}>
-        <span aria-hidden="true" style={{ fontSize: 16 }}>{sharing ? "📡" : "⚠️"}</span>
-        <span style={{ fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 }}>{text}</span>
+      <div data-testid="live-share-notice" data-live-state={state} role="status"
+        style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }}>
+        <span aria-hidden="true" style={{ fontSize: 16 }}>{sharing ? "📡" : state === "starting" ? "⏳" : "⚠️"}</span>
+        <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 }}>{text}</span>
+          {sharing && (
+            <button type="button" data-testid="live-share-stop" onClick={() => liveSessionRef.current.stopSharing("explicit")}
+              style={{ ...linkBtn, color: T.pgd }}>{HAVEN_LIVE_STOP_LABEL}</button>
+          )}
+        </span>
       </div>
     );
+    const resume = canResume ? (
+      <button type="button" data-testid="live-share-resume" onClick={() => liveSessionRef.current.resumeTap()}
+        style={{ width: "100%", padding: "13px 16px", marginTop: -4, marginBottom: 12, borderRadius: 14, border: "none", background: T.pg, color: "#fff", fontSize: 15, fontWeight: 800, fontFamily: FONT, cursor: "pointer" }}>
+        {HAVEN_LIVE_RESUME_LABEL}
+      </button>
+    ) : null;
     // Android 13+, notifications refused: sharing still runs; say the notification is hidden.
     const notifWarn = sharing && nativeNotificationsOff ? (
       <div data-testid="live-share-notifications-off" role="status"
@@ -2903,8 +2964,8 @@ export default function HavenProApp() {
       </div>
     ) : null;
     // Native spike build only: counts and times (never coordinates) for device testing.
-    if (!(HAVEN_NATIVE_SPIKE_DIAGNOSTICS && havenIsNativeApp())) return <>{notice}{notifWarn}</>;
-    return <>{notice}{notifWarn}<HavenLiveDiagPanel T={T} font={FONT} /></>;
+    if (!(HAVEN_NATIVE_SPIKE_DIAGNOSTICS && havenIsNativeApp())) return <>{notice}{resume}{notifWarn}</>;
+    return <>{notice}{resume}{notifWarn}<HavenLiveDiagPanel T={T} font={FONT} /></>;
   }
 
   function formatElapsed(ms) {

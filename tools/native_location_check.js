@@ -27,6 +27,11 @@
  *      on only in the native spike copy.
  *  N8. Native project: plugin versions pinned; useLegacyBridge; iOS location background
  *      mode + When In Use string; no Android background-location permission.
+ *  N10. 0037 on the native app: the session id lives in the Keychain / Keystore plugin
+ *      (this device only, never synced); a relaunch continues a stored session with no
+ *      start; a refused stored id is deleted and Resume shown; another user's entry is
+ *      deleted unread; Resume stores the new id; sign-out deletes it and calls stop({}).
+ *      Start / resume / stop go through native HTTP like the update.
  *
  * Coordinates are never printed (assertions report booleans). Fixtures are a public
  * landmark (Orlando City Hall).
@@ -43,6 +48,9 @@ const JOB = "aaaaaaaa-aaaa-4aaa-8aaa-0000000000c7";
 const DEST = { lat: 28.538336, lng: -81.379234 };
 const NEAR = { lat: 28.538836, lng: -81.379234 };
 const LIVE_PATH = "/rest/v1/rpc/pro_update_live_location";
+const SID = "61616161-2222-4333-8444-0000000000c7";
+const SID2 = "62626262-2222-4333-8444-0000000000c7";
+const SESSION_RPC = /\/rest\/v1\/rpc\/pro_(start|resume|stop)_live_location$/;
 const NOTICE = "Sharing your location with this customer until you arrive.";
 
 let pass = 0;
@@ -57,7 +65,7 @@ const pluginLoc = (p, o) => Object.assign({ latitude: p.lat, longitude: p.lng, a
 // Fake Capacitor runtime + plugins.
 function fakeNative(platform, opts) {
   opts = opts || {};
-  const log = { addWatcher: [], removeWatcher: [], requestPermissions: 0, http: [] };
+  const log = { addWatcher: [], removeWatcher: [], requestPermissions: 0, http: [], rpc: [], secure: [] };
   const watchers = new Map();
   let seq = 0;
   const bg = {
@@ -67,19 +75,39 @@ function fakeNative(platform, opts) {
   const geo = { async requestPermissions() { log.requestPermissions++; return { location: opts.iosDenied ? "denied" : "granted" }; } };
   const http = {
     async request(req) {
+      const m = SESSION_RPC.exec(String(req.url || ""));
+      if (m) {
+        // 0037 start / resume / stop: logged apart from the location updates.
+        log.rpc.push({ name: m[1], data: req.data });
+        log.order = (log.order || []).concat("rpc:" + m[1]);
+        const custom = typeof opts.rpc === "function" ? opts.rpc(m[1], req) : null;
+        if (custom) return custom;
+        if (m[1] === "start") return { status: 200, data: { ok: true, session_id: SID, started_at: new Date().toISOString() } };
+        if (m[1] === "resume") return { status: 200, data: { ok: true, session_id: SID2, started_at: new Date().toISOString() } };
+        return { status: 200, data: { ok: true, stopped: true } };
+      }
       log.http.push(req);
       if (typeof opts.http === "function") return opts.http(req, log.http.length);
       return { status: 200, data: { ok: true, received_at: new Date().toISOString() } };
     },
+  };
+  // Keychain / Keystore plugin (@aparajita/capacitor-secure-storage native methods).
+  // opts.secureItems: a Map shared between renders = what survives an app restart.
+  const items = opts.secureItems || new Map();
+  const secure = {
+    async internalSetItem(o) { log.secure.push(["set", o]); items.set(o.prefixedKey, o.data); },
+    async internalGetItem(o) { log.secure.push(["get", o]); return { data: items.has(o.prefixedKey) ? items.get(o.prefixedKey) : null }; },
+    async internalRemoveItem(o) { log.secure.push(["remove", o]); return { success: items.delete(o.prefixedKey) }; },
+    async internalGetPrefixedKeys(o) { log.secure.push(["keys", o]); return { keys: [...items.keys()].filter(k => k.startsWith(o.prefix)) }; },
   };
   log.notif = [];
   const notif = opts.notif ? {
     async checkPermissions() { log.notif.push("check"); log.order = (log.order || []).concat("notifCheck"); return { display: opts.notif === "granted" ? "granted" : (opts.notif === "denied-already" ? "denied" : "prompt") }; },
     async requestPermissions() { log.notif.push("request"); return { display: opts.notif === "allow" ? "granted" : "denied" }; },
   } : undefined;
-  const plugins = { BackgroundGeolocation: bg, Geolocation: geo, CapacitorHttp: http, LocalNotifications: notif };
+  const plugins = { BackgroundGeolocation: bg, Geolocation: geo, CapacitorHttp: http, LocalNotifications: notif, SecureStorage: secure };
   return {
-    log, watchers,
+    log, watchers, items,
     emit: loc => { for (const cb of watchers.values()) cb(loc, undefined); },
     fail: err => { for (const cb of watchers.values()) cb(undefined, err); },
     Capacitor: { isNativePlatform: () => true, getPlatform: () => platform, registerPlugin: name => plugins[name] },
@@ -206,11 +234,11 @@ async function adapterChecks() {
     sandbox.globalThis = sandbox;
     vm.createContext(sandbox);
     vm.runInContext(read("backend_adapter.js") + "\n" + read("pro_native_location.js") + "\n;globalThis.__api = { sendProLiveLocation };", sandbox);
-    const r = await sandbox.__api.sendProLiveLocation(JOB, { lat: NEAR.lat, lng: NEAR.lng, capturedAt: Date.UTC(2026, 10, 10, 18, 0, 0) });
+    const r = await sandbox.__api.sendProLiveLocation(JOB, SID, { lat: NEAR.lat, lng: NEAR.lng, capturedAt: Date.UTC(2026, 10, 10, 18, 0, 0) });
     if (label === "ok") {
       const req = f.log.http[0];
       ok(fetchCalls.length === 0 && f.log.http.length === 1, "N5. native app: the live POST uses native HTTP, never the web view's fetch");
-      ok(JSON.stringify(Object.keys(req.data).sort()) === JSON.stringify(["p_captured_at", "p_job_id", "p_lat", "p_lng"]) && req.data.p_lat === NEAR.lat && req.data.p_captured_at === "2026-11-10T18:00:00.000Z", "N5. same body { p_job_id, p_lat, p_lng, p_captured_at }");
+      ok(JSON.stringify(Object.keys(req.data).sort()) === JSON.stringify(["p_captured_at", "p_job_id", "p_lat", "p_lng", "p_session_id"]) && req.data.p_session_id === SID && req.data.p_lat === NEAR.lat && req.data.p_captured_at === "2026-11-10T18:00:00.000Z", "N5. same body { p_job_id, p_session_id, p_lat, p_lng, p_captured_at }");
       ok(req.headers.apikey && req.headers.Authorization === "Bearer tok" && req.headers["Content-Type"] === "application/json", "N5. same headers (anon apikey + session JWT)");
     }
     ok(want(r), "N5. native " + label + " → same result as on the web (" + r.state + ")");
@@ -249,7 +277,7 @@ async function renderApp(opts) {
   Object.defineProperty(window.navigator, "geolocation", { configurable: true, value: {
     watchPosition() { browserGeoUsed.n++; browserGeoUsed.active++; return 99; }, clearWatch() { browserGeoUsed.active = Math.max(0, browserGeoUsed.active - 1); }, getCurrentPosition() { browserGeoUsed.n++; },
   } });
-  const nat = fakeNative(opts.platform || "ios", { http: (req, n) => opts.live(n, req), notif: opts.notif });
+  const nat = fakeNative(opts.platform || "ios", { http: (req, n) => opts.live(n, req), notif: opts.notif, rpc: opts.rpc, secureItems: opts.secureItems });
   window.Capacitor = nat.Capacitor;
   const calls = [];
   const state = { rows: opts.rows || [], session: { access_token: "tok", user: { id: PRO_ID, email: "pro@example.com", user_metadata: { role: "pro" } } } };
@@ -298,20 +326,31 @@ const button = (w, label, inDialog) => Array.from(w.document.querySelectorAll("b
 const notice = w => w.document.querySelector('[data-testid="live-share-notice"]');
 const fastRateLimited = () => ({ status: 200, data: { ok: false, error: "rate_limited", retry_after_s: 0.2 } });
 async function openJob(w) { clickText(w, /My Jobs$/); await sleep(150); clickText(w, /Fix leaking faucet/); await sleep(200); }
+// A restored en_route job has no session (0037): open it and tap "Resume location sharing".
+async function resumeSharing(w) {
+  await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
+  await openJob(w);
+  await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-resume"]'), "Resume button");
+  w.document.querySelector('[data-testid="live-share-resume"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+}
+const secureKey = (user, job) => "haven.live.v1." + user + "." + job;
 
 async function appChecks() {
   console.log("N6 App on a mocked native runtime:");
   for (const platform of ["ios", "android"]) {
     const app = await renderApp({ platform, rows: [activeRow()], live: fastRateLimited, diagnostics: true });
     const w = app.window;
+    await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
+    await sleep(400);
+    ok(app.nat.log.addWatcher.length === 0 && app.nat.log.rpc.length === 0, "N6. " + platform + ": a restored job with no session: no background watcher, no start (0037)");
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.log.addWatcher.length === 1, platform + " watcher");
-    ok(app.browserGeoUsed.n === 0, "N6. " + platform + ": the en-route watch uses the native plugin, not the browser's location");
+    ok(app.browserGeoUsed.active === 0 && app.nat.log.rpc.map(r => r.name).join() === "resume", "N6. " + platform + ": after Resume (resume through native HTTP) the en-route watch is the native plugin, not the browser's location");
     app.nat.emit(pluginLoc(NEAR));
     await waitFor(w, () => app.nat.log.http.filter(r => r.url.includes(LIVE_PATH)).length >= 2, platform + " native sends");
     const live = app.nat.log.http.filter(r => r.url.includes(LIVE_PATH));
-    ok(live[0].method === "POST" && live[0].data.p_job_id === JOB && live[0].data.p_lat === NEAR.lat && typeof live[0].data.p_captured_at === "string", "N6. " + platform + ": a plugin position is sent through native HTTP with the job id and fix time");
-    ok(!app.calls.some(c => c.url.includes(LIVE_PATH)), "N6. " + platform + ": the web view's fetch never carries the live point");
-    await openJob(w);
+    ok(live[0].method === "POST" && live[0].data.p_job_id === JOB && live[0].data.p_session_id === SID2 && live[0].data.p_lat === NEAR.lat && typeof live[0].data.p_captured_at === "string", "N6. " + platform + ": a plugin position is sent through native HTTP with the job id, the session id and fix time");
+    ok(!app.calls.some(c => c.url.includes(LIVE_PATH) || SESSION_RPC.test(c.url)), "N6. " + platform + ": the web view's fetch never carries the live point or a session call");
     await waitFor(w, x => !!notice(x), "notice");
     const panel = w.document.querySelector('[data-testid="live-diag"]');
     ok(!!panel && /Positions received: [1-9]/.test(panel.textContent) && !hasCoord(panel.textContent), "N7. " + platform + ": the spike panel shows counts, never coordinates");
@@ -321,6 +360,7 @@ async function appChecks() {
     const n = app.nat.log.http.length;
     await sleep(900);
     ok(app.nat.log.http.length === n, "N6. " + platform + ": NOT_AUTHORIZED stops sending at once (Fix 1)");
+    ok(app.nat.log.rpc.filter(r => r.name === "stop").length === 1 && !app.nat.items.has(secureKey(PRO_ID, JOB)), "N10. " + platform + ": a revoke calls stop({p_job_id}) and deletes the stored id");
     ok(notice(w).getAttribute("data-live-state") === "no-permission", "N6. " + platform + ": the notice says the location isn't shared without permission");
     ok(!app.logged.some(hasCoord), "N6. " + platform + ": no coordinates in console output");
     w.close();
@@ -329,19 +369,25 @@ async function appChecks() {
     // Arrived and sign-out remove the plugin watcher (Fix 2 path, native).
     const app = await renderApp({ platform: "ios", rows: [activeRow()], live: () => ({ status: 200, data: { ok: true } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.log.addWatcher.length === 1 && app.nat.watchers.size === 1, "watcher");
     app.nat.emit(pluginLoc(NEAR));
-    await openJob(w);
     await waitFor(w, x => !!button(x, "I've Arrived"), "arrival gate");
     button(w, "I've Arrived").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
     await waitFor(w, () => app.state.rows[0].status === "arrived" && app.nat.watchers.size === 0, "arrived removes watcher");
     ok(app.nat.log.removeWatcher.length >= 1 && app.nat.watchers.size === 0, "N6. Arrived ends the native location watcher (no tracking after arrival)");
+    await sleep(200);
+    ok(!app.nat.items.has(secureKey(PRO_ID, JOB)) && !w.document.querySelector('[data-testid="live-share-resume"]'), "N10. Arrived deletes the stored id; no Resume");
     w.close();
   }
   {
     const app = await renderApp({ platform: "android", rows: [activeRow()], live: () => ({ status: 200, data: { ok: true } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
+    await waitFor(w, () => app.nat.items.has(secureKey(PRO_ID, JOB)), "id stored");
+    const setCall = app.nat.log.secure.find(c => c[0] === "set")[1];
+    ok(setCall.data === SID2 && setCall.sync === false && setCall.access === 3, "N10. Resume stores the new id in the Keychain / Keystore (never synced; iOS: this device only)");
     clickText(w, /^Profile$/); await sleep(80);
     await waitFor(w, x => !!button(x, "Sign Out", false), "Sign Out");
     button(w, "Sign Out", false).click();
@@ -349,6 +395,11 @@ async function appChecks() {
     button(w, "Sign out", true).click();
     await waitFor(w, () => !app.state.session && app.nat.watchers.size === 0, "sign-out removes watcher");
     ok(app.nat.watchers.size === 0 && app.nat.log.removeWatcher.length >= 1, "N6. sign-out ends the native location watcher and its notification");
+    const order = app.state.order || [];
+    const stopIdx = app.nat.log.order.lastIndexOf("rpc:stop");
+    const stopCall = app.nat.log.rpc.filter(r => r.name === "stop").pop();
+    ok(stopIdx >= 0 && stopCall && JSON.stringify(stopCall.data) === "{}" && order.includes("signOut"), "N10. sign-out calls stop({}) through native HTTP");
+    ok(app.nat.items.size === 0, "N10. sign-out deletes the stored id from the Keychain / Keystore");
     w.close();
   }
 }
@@ -444,23 +495,23 @@ async function groupBChecks() {
     {
       const auths = [];
       const { api, counts } = loadAdapterRefresh(async (url, init) => { auths.push(init.headers.Authorization); return auths.length === 1 ? json(401, {}) : json(200, { ok: true }); }, async () => okSession());
-      const r = await api.sendProLiveLocation(JOB, fix);
+      const r = await api.sendProLiveLocation(JOB, SID, fix);
       ok(r.state === "ok" && counts.refresh === 1 && auths.length === 2 && auths[0] === "Bearer old-token" && auths[1] === "Bearer new-token", "V4. 401 → refresh once → retry once with the new token → ok");
     }
     {
       let n = 0;
       const { api, counts } = loadAdapterRefresh(async () => { n++; return json(401, {}); }, async () => okSession());
-      const r = await api.sendProLiveLocation(JOB, fix);
+      const r = await api.sendProLiveLocation(JOB, SID, fix);
       ok(r.state === "stop" && r.error === "not_authenticated" && counts.refresh === 1 && n === 2, "V4. still 401 after the refresh → sharing stops (one refresh, one retry)");
     }
     {
       const { api } = loadAdapterRefresh(async () => json(401, {}), async () => ({ data: { session: null }, error: { status: 400, name: "AuthApiError", message: "Invalid Refresh Token" } }));
-      const r = await api.sendProLiveLocation(JOB, fix);
+      const r = await api.sendProLiveLocation(JOB, SID, fix);
       ok(r.state === "stop" && r.error === "not_authenticated", "V4. the refresh is refused (signed out elsewhere) → stop");
     }
     {
       const { api } = loadAdapterRefresh(async () => json(401, {}), async () => { throw new TypeError("Failed to fetch"); });
-      const r = await api.sendProLiveLocation(JOB, fix);
+      const r = await api.sendProLiveLocation(JOB, SID, fix);
       ok(r.state === "retry", "V4. the refresh fails for lack of network → brief outage (retry), not a silent stop");
     }
     {
@@ -468,13 +519,13 @@ async function groupBChecks() {
       ok(api.HAVEN_LIVE_REFRESH_TIMEOUT_MS === 10000, "V4. the refresh has a 10 s limit");
       const started = Date.now();
       const realTO = global.setTimeout;
-      const r = await Promise.race([api.sendProLiveLocation(JOB, fix), new Promise(res => realTO(() => res({ state: "hung" }), 12000))]);
+      const r = await Promise.race([api.sendProLiveLocation(JOB, SID, fix), new Promise(res => realTO(() => res({ state: "hung" }), 12000))]);
       ok(r.state === "retry" && Date.now() - started < 11500, "V4. a refresh that hangs (throttled background web view) gives up after 10 s → retry");
     }
     {
       let n = 0;
       const { api, counts } = loadAdapterRefresh(async () => { n++; return json(403, {}); }, async () => okSession());
-      const r = await api.sendProLiveLocation(JOB, fix);
+      const r = await api.sendProLiveLocation(JOB, SID, fix);
       ok(r.state === "stop" && counts.refresh === 0 && n === 1, "V4. 403 (not an expired sign-in) still stops at once, no refresh");
     }
   }
@@ -505,6 +556,7 @@ async function groupBChecks() {
     // V2: a real server refusal ends the background watch; a foreground watch keeps Arrived working.
     const app = await renderApp({ platform: "ios", rows: [activeRow()], live: () => ({ status: 200, data: { ok: false, error: "tracking_not_active" } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
     app.nat.emit(pluginLoc(NEAR));
     await waitFor(w, () => app.nat.watchers.size === 0 && app.browserGeoUsed.active === 1, "background watch ended, foreground watch on", 200);
@@ -519,6 +571,7 @@ async function groupBChecks() {
     // V5: Android permission denied → the plugin watcher is cleared; it re-arms when the Pro comes back.
     const app = await renderApp({ platform: "android", rows: [activeRow()], live: () => ({ status: 200, data: { ok: true } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
     app.nat.fail({ code: "NOT_AUTHORIZED", message: "Permission denied." });
     await waitFor(w, () => app.nat.watchers.size === 0, "watcher cleared on denial");
@@ -526,17 +579,19 @@ async function groupBChecks() {
     await sleep(300);
     ok(app.nat.log.addWatcher.length === 1, "V5. it is not re-armed on its own");
     w.document.dispatchEvent(new w.Event("visibilitychange"));
-    await waitFor(w, () => app.nat.watchers.size === 1, "re-armed on resume");
-    ok(app.nat.log.addWatcher.length === 2, "V5. coming back to the app re-arms the watch once");
+    await waitFor(w, () => app.browserGeoUsed.active === 1, "re-armed on return");
+    await sleep(300);
+    ok(app.nat.log.addWatcher.length === 1 && app.nat.watchers.size === 0 && app.browserGeoUsed.active === 1, "V5. coming back to the app re-arms a foreground watch once; no background watcher until Resume (0037)");
+    ok(!app.nat.log.rpc.some(r => r.name === "start") && app.nat.log.rpc.filter(r => r.name === "resume").length === 1, "N10. permission returning never starts or resumes by itself");
     w.close();
   }
   {
     // V6 in the app: notifications refused → sharing on + a plain warning.
     const app = await renderApp({ platform: "android", notif: "prompt", rows: [activeRow()], live: () => ({ status: 200, data: { ok: true } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
     app.nat.emit(pluginLoc(NEAR));
-    await openJob(w);
     await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-notifications-off"]'), "notifications-off warning");
     const warn = w.document.querySelector('[data-testid="live-share-notifications-off"]').textContent;
     ok(notice(w).getAttribute("data-live-state") === "sharing" && /Notifications are off for Haven Pro/.test(warn) && /still shared/.test(warn), "V6. app: sharing stays on and the warning explains the hidden notification");
@@ -547,6 +602,7 @@ async function groupBChecks() {
     let release; const slowLive = () => new Promise(r => { release = () => r({ status: 200, data: { ok: true } }); });
     const app = await renderApp({ platform: "ios", rows: [activeRow()], live: (n) => (n === 1 ? slowLive() : { status: 200, data: { ok: true } }) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
     app.nat.emit(pluginLoc(NEAR));
     await waitFor(w, () => app.nat.log.http.length === 1 && typeof release === "function", "send in flight");
@@ -561,13 +617,15 @@ async function groupBChecks() {
     const releasedAt = Date.now(); release();
     await waitFor(w, () => !!app.state.order, "signed out");
     ok(app.nat.log.order.lastIndexOf("removeWatcher") >= 0 && app.state.signOutAt >= releasedAt, "sign-out order: sender stopped and watch ended first, then the in-flight send settled, then signOut");
+    ok(app.nat.log.order.lastIndexOf("removeWatcher") < app.nat.log.order.lastIndexOf("rpc:stop"), "0037 sign-out order: watch ended → in-flight send settled → stop({}) → signOut");
     ok(app.nat.log.http.length === 1, "no new send starts during sign-out");
     w.close();
   }
   {
     // …and a send that never finishes can't hold sign-out for more than ~3 s.
-    const app = await renderApp({ platform: "ios", rows: [activeRow()], live: () => new Promise(() => {}) });
+    const app = await renderApp({ platform: "ios", rows: [activeRow()], live: () => new Promise(() => {}), rpc: name => (name === "stop" ? new Promise(() => {}) : null) });
     const w = app.window;
+    await resumeSharing(w);
     await waitFor(w, () => app.nat.watchers.size === 1, "watcher");
     app.nat.emit(pluginLoc(NEAR));
     await waitFor(w, () => app.nat.log.http.length === 1, "send in flight");
@@ -577,8 +635,8 @@ async function groupBChecks() {
     await waitFor(w, x => !!button(x, "Sign out", true), "confirm");
     const t0 = Date.now();
     button(w, "Sign out", true).click();
-    await waitFor(w, () => !!app.state.order, "signed out", 240);
-    ok(Date.now() - t0 < 4500, "a stuck send never blocks sign-out (gives up after about 3 s)");
+    await waitFor(w, () => !!app.state.order, "signed out", 600);
+    ok(Date.now() - t0 < 11000, "a stuck send and a stop({}) that never answers can't block sign-out (about 3 s + 3 s + one 3 s retry)");
     w.close();
   }
 
@@ -601,6 +659,61 @@ async function groupBChecks() {
   }
 }
 
+// ── N10: 0037 sessions on the native app (Keychain / Keystore) ─────────────
+async function sessionRecoveryChecks() {
+  console.log("N10 0037 sessions, kill and relaunch (Keychain / Keystore):");
+  const liveOf = app => app.nat.log.http.filter(r => r.url.includes(LIVE_PATH));
+  for (const platform of ["ios", "android"]) {
+    // The app was killed mid-drive: the Keychain still holds this Pro's id for this job.
+    const items = new Map([[secureKey(PRO_ID, JOB), SID]]);
+    const app = await renderApp({ platform, rows: [activeRow()], live: fastRateLimited, secureItems: items });
+    const w = app.window;
+    await waitFor(w, () => app.nat.log.addWatcher.length === 1, platform + " background watcher from the stored session");
+    app.nat.emit(pluginLoc(NEAR));
+    await waitFor(w, () => liveOf(app).length >= 2, platform + " sends");
+    ok(app.nat.log.rpc.length === 0 && liveOf(app).every(r => r.data.p_session_id === SID), "N10. " + platform + ": relaunch with a stored id → no start, no resume; updates continue with the stored id");
+    const get = app.nat.log.secure.find(c => c[0] === "get");
+    ok(!!get && get[1].prefixedKey === secureKey(PRO_ID, JOB) && get[1].sync === false, "N10. " + platform + ": the id is read from the Keychain / Keystore by user + job");
+    await openJob(w);
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "sharing", "sharing notice");
+    ok(true, "N10. " + platform + ": the screen says sharing is on");
+    w.close();
+  }
+  {
+    // The stored id was stopped / expired on the server → deleted, Resume shown, nothing automatic.
+    const items = new Map([[secureKey(PRO_ID, JOB), SID]]);
+    const app = await renderApp({ platform: "ios", rows: [activeRow()], live: () => ({ status: 200, data: { ok: false, error: "session_stopped", reason: "expired" } }), secureItems: items });
+    const w = app.window;
+    await waitFor(w, () => app.nat.log.addWatcher.length === 1, "watcher");
+    app.nat.emit(pluginLoc(NEAR));
+    await waitFor(w, () => liveOf(app).length >= 1 && !items.has(secureKey(PRO_ID, JOB)), "refused + deleted");
+    await waitFor(w, () => app.nat.watchers.size === 0, "background watch ends");
+    await openJob(w);
+    await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-resume"]'), "Resume");
+    ok(/30 minutes/.test(notice(w).textContent) && app.nat.log.rpc.length === 0 && liveOf(app).length === 1, "N10. a stored id the server refused (expired): deleted, background watch ended, Resume offered, never a new start");
+    w.close();
+  }
+  {
+    // Another Pro's id left on this phone: deleted unread, never sent.
+    const OTHER = "cccccccc-dddd-4eee-8fff-0000000000ee";
+    const items = new Map([[secureKey(OTHER, JOB), SID]]);
+    const app = await renderApp({ platform: "android", rows: [activeRow()], live: () => ({ status: 200, data: { ok: true } }), secureItems: items });
+    const w = app.window;
+    await waitFor(w, x => leaf(x).includes("My Jobs"), "signed in");
+    await sleep(600);
+    ok(!items.has(secureKey(OTHER, JOB)) && liveOf(app).length === 0 && app.nat.log.rpc.length === 0 && app.nat.log.addWatcher.length === 0, "N10. account switch: another Pro's stored id is deleted unread and never used");
+    w.close();
+  }
+  {
+    // The plugin is part of the native project.
+    const npkg = JSON.parse(read("native/package.json"));
+    ok(npkg.dependencies["@aparajita/capacitor-secure-storage"] === "8.0.1", "N10. Keychain / Keystore plugin pinned (8.0.1)");
+    const spm = read("native/ios/App/CapApp-SPM/Package.swift");
+    const gradle = read("native/android/capacitor.settings.gradle");
+    ok(/AparajitaCapacitorSecureStorage/.test(spm) && /aparajita-capacitor-secure-storage/.test(gradle), "N10. the plugin is in the synced iOS and Android projects");
+  }
+}
+
 // The integration check (tools/native_integration_check.js) reuses this harness.
 module.exports = { renderApp, fakeNative, pluginLoc, activeRow, waitFor, clickText, button, notice, openJob, leaf, sleep, hasCoord, JOB, PRO_ID, NEAR, DEST, LIVE_PATH, NOTICE };
 if (require.main === module) (async () => {
@@ -608,6 +721,7 @@ if (require.main === module) (async () => {
   await adapterChecks();
   await appChecks();
   await groupBChecks();
+  await sessionRecoveryChecks();
   shippedChecks();
   console.log(`OK: native background-location spike checks passed (${pass} assertions).`);
   process.exit(0);

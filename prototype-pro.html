@@ -872,21 +872,37 @@ async function fetchAssignedJobDestination(jobId) {
   }
 }
 
-// Live location while Driving to Job (pro_update_live_location, migration 0032).
-// The point travels only in the POST JSON body, never on a URL. Never logged,
-// never stored. No session -> no call. Result for havenCreateLiveSender:
+// Live location while Driving to Job: 0037 sessions (contract at Customer PR #99
+// b02ad290). pro_update_live_location(p_job_id, p_session_id, p_lat, p_lng,
+// p_captured_at): the session id from start / resume goes with every point. The
+// old 4-argument shape is never sent. The point travels only in the POST JSON
+// body, never on a URL. Never logged, never stored. No session -> no call.
+// Result for havenCreateLiveSender:
 //   { state: "ok" } | { state: "rate_limited", retryAfterS } |
-//   { state: "stop", error } (a real refusal: stop sending) |
+//   { state: "skip" } (invalid_point: drop that fix, keep the session) |
+//   { state: "stop", error, reason? } (a real refusal: stop sending) |
 //   { state: "retry" } (brief outage: thrown fetch, 5xx, 408 or a malformed
 //   success body; the sender backs off 10 s / 20 s / 30 s and keeps sharing).
-async function sendProLiveLocation(jobId, fix) {
+async function sendProLiveLocation(jobId, sessionId, fix) {
   const cfg = getSupabaseConfig();
   if (!cfg || !looksLikeUuid(jobId)) return { state: "stop", error: "not_found" };
+  if (!looksLikeUuid(sessionId)) return { state: "stop", error: "session_required" }; // never sent without one
   const actor = await resolveHavenJobWriteAuth(cfg);
   if (!actor.ok || actor.mode !== "session") return { state: "stop", error: "not_authenticated" };
-  const body = { p_job_id: jobId, p_lat: fix.lat, p_lng: fix.lng };
+  const body = { p_job_id: jobId, p_session_id: sessionId, p_lat: fix.lat, p_lng: fix.lng };
   if (typeof fix.capturedAt === "number" && Number.isFinite(fix.capturedAt)) body.p_captured_at = new Date(fix.capturedAt).toISOString();
-  const url = `${cfg.url}/rest/v1/rpc/pro_update_live_location`;
+  const res = await havenLiveRpcPost(cfg, actor, "pro_update_live_location", body);
+  if (res.thrown) return { state: "retry" };
+  return havenMapLiveSendResponse(res.response, res.body);
+}
+
+// One POST to a live-location RPC. Native app: Capacitor's native HTTP (keeps
+// working in the background); browser: fetch. A 401, or a 200 with
+// not_authenticated, refreshes the sign-in once (10 s) and resends the same body
+// (contract §3: same session, never start/resume because of it).
+// -> { thrown: true } | { response, body } (body: the parsed JSON, or undefined).
+async function havenLiveRpcPost(cfg, actor, name, body) {
+  const url = `${cfg.url}/rest/v1/rpc/${name}`;
   const post = async (authorization) => {
     const headers = {
       apikey: actor.headers.apikey,
@@ -894,25 +910,59 @@ async function sendProLiveLocation(jobId, fix) {
       "Content-Type": "application/json",
       Accept: "application/json",
     };
-    // Native app: Capacitor's native HTTP (keeps working in the background; same
-    // URL, headers and JSON body). Browser: fetch, unchanged.
     return typeof havenUseNativeHttp === "function" && havenUseNativeHttp()
       ? await havenNativeHttpPost(url, headers, body)
       : await fetch(url, { method: "POST", headers: headers, body: JSON.stringify(body) });
   };
-  let res;
-  try { res = await post(actor.headers.Authorization); } catch (e) { return { state: "retry" }; }
-  if (res.status === 401) {
+  const readBody = async (r) => { try { return await r.json(); } catch (e) { return undefined; } };
+  let res, parsed;
+  try { res = await post(actor.headers.Authorization); } catch (e) { return { thrown: true }; }
+  parsed = await readBody(res);
+  const lostSignIn = res.status === 401 || (res.status === 200 && parsed && parsed.ok === false && parsed.error === "not_authenticated");
+  if (lostSignIn) {
     // Founder decision 2026-11-11: an expired sign-in mid-drive refreshes the
     // session once (10 s limit) and retries once before sharing stops. A refresh
     // that only timed out or had no network (e.g. a throttled background WebView)
     // is a brief outage (retry), never a silent stop.
     const refreshed = await havenRefreshSessionForLive(HAVEN_LIVE_REFRESH_TIMEOUT_MS);
-    if (!refreshed.ok) return refreshed.definitive ? { state: "stop", error: "not_authenticated" } : { state: "retry" };
-    try { res = await post(`Bearer ${refreshed.token}`); } catch (e) { return { state: "retry" }; }
+    if (!refreshed.ok) return refreshed.definitive ? { response: { status: 401, ok: false }, body: undefined } : { thrown: true };
+    try { res = await post(`Bearer ${refreshed.token}`); } catch (e) { return { thrown: true }; }
+    parsed = await readBody(res);
   }
-  return havenMapLiveSendResponse(res);
+  return { response: res, body: parsed };
 }
+
+// start / resume / stop (0037). jobId null on stop = every job of mine (sign-out).
+// -> { state: "ok", sessionId?, stopped? } | { state: "refused", error, reason? } | { state: "retry" }
+async function havenLiveSessionCall(name, jobId) {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return { state: "refused", error: "not_configured" };
+  if (jobId != null && !looksLikeUuid(jobId)) return { state: "refused", error: "not_found" };
+  const actor = await resolveHavenJobWriteAuth(cfg);
+  if (!actor.ok || actor.mode !== "session") return { state: "refused", error: "not_authenticated" };
+  const res = await havenLiveRpcPost(cfg, actor, name, jobId == null ? {} : { p_job_id: jobId });
+  if (res.thrown) return { state: "retry" };
+  const r = res.response, out = res.body;
+  if (r.status === 401 || r.status === 403) return { state: "refused", error: "not_authenticated" };
+  if (r.status >= 500 || r.status === 408) return { state: "retry" };
+  if (!r.ok) {
+    // Deadlock / serialization failure is worth one more try (contract §2, sign-out).
+    const code = out && typeof out === "object" ? out.code : null;
+    if (code === "40P01" || code === "40001") return { state: "retry" };
+    return { state: "refused", error: "http_" + r.status };
+  }
+  if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
+  if (out.ok === true) {
+    const sid = typeof out.session_id === "string" && looksLikeUuid(out.session_id) ? out.session_id.toLowerCase() : null;
+    if ((name === "pro_start_live_location" || name === "pro_resume_live_location") && !sid) return { state: "retry" };
+    return { state: "ok", sessionId: sid, stopped: out.stopped === true };
+  }
+  if (out.ok === false && typeof out.error === "string" && out.error) return { state: "refused", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
+  return { state: "retry" };
+}
+const proStartLiveLocation = jobId => havenLiveSessionCall("pro_start_live_location", jobId);
+const proResumeLiveLocation = jobId => havenLiveSessionCall("pro_resume_live_location", jobId);
+const proStopLiveLocation = jobId => havenLiveSessionCall("pro_stop_live_location", jobId == null ? null : jobId);
 const HAVEN_LIVE_REFRESH_TIMEOUT_MS = 10000;
 // { ok: true, token } | { ok: false, definitive } — definitive means the
 // session really can't be renewed (signed out, refresh token rejected).
@@ -942,18 +992,22 @@ async function havenRefreshSessionForLive(timeoutMs) {
     if (timer) clearTimeout(timer);
   }
 }
-async function havenMapLiveSendResponse(res) {
+async function havenMapLiveSendResponse(res, parsed) {
   if (res.status === 401 || res.status === 403) return { state: "stop", error: "not_authenticated" };
   if (res.status === 429) return { state: "rate_limited", retryAfterS: null };
   if (res.status >= 500 || res.status === 408) return { state: "retry" };
-  if (!res.ok) return { state: "stop", error: "http_" + res.status };
-  let out = null;
-  try { out = await res.json(); } catch (e) { out = null; }
+  if (!res.ok) {
+    const code = parsed && typeof parsed === "object" ? parsed.message : null;
+    return { state: "stop", error: code === "session_required" ? "session_required" : "http_" + res.status };
+  }
+  let out = parsed;
+  if (out === undefined && typeof res.json === "function") { try { out = await res.json(); } catch (e) { out = null; } }
   if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
   if (out.ok === true) return { state: "ok" };
   if (out.ok !== false || typeof out.error !== "string" || !out.error) return { state: "retry" }; // malformed
   if (out.error === "rate_limited") return { state: "rate_limited", retryAfterS: out.retry_after_s };
-  return { state: "stop", error: out.error };
+  if (out.error === "invalid_point") return { state: "skip" };
+  return { state: "stop", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
 }
 
 // Read the assigned job's current status. null on miss / error (caller fail-closes).
@@ -2529,10 +2583,12 @@ function HavenEnRouteNavigation(props) {
 }
 // Live location while Driving to Job (Pro). Founder approved 2026-11-06 (draft).
 //
-// What it does: while the assigned Pro's job is en_route, the Haven Pro app
-// sends the Pro's latest location to that job's Customer through
-// public.pro_update_live_location (migration 0032), using the app's existing
-// location watch. Nothing else: no history, no geocoding, no ETA or route.
+// What it does: while the assigned Pro's job is en_route and a 0037 sharing
+// session is open (pro_live_session.js), the Haven Pro app sends the Pro's
+// latest location to that job's Customer through
+// public.pro_update_live_location(p_job_id, p_session_id, …) (migrations 0032 +
+// 0037), using the app's existing location watch. Nothing else: no history, no
+// geocoding, no ETA or route.
 //
 // Rules (Hub prompt CLAUDE_PROMPT_PRO_LIVE_TRACKING):
 // - Only a backend-claimed job, status en_route, signed in. SIM/demo, board,
@@ -2543,8 +2599,10 @@ function HavenEnRouteNavigation(props) {
 // - First good fix is sent at once. Then at most every 10 s while the Pro has
 //   moved >= ~25 m since the last successful send, else a 30 s heartbeat.
 // - rate_limited: wait retry_after_s (4 s if missing) and carry on.
-// - Any other refusal (not_found, tracking_not_active, not_authenticated,
-//   invalid_point, 401/403, other 4xx) stops sending for this job.
+// - invalid_point (0037 §3): drop that fix, keep the session.
+// - Any other refusal (session_stopped, not_found, tracking_not_active,
+//   not_authenticated, 401/403, other 4xx) stops this sender; the session
+//   controller (pro_live_session.js) decides what the Pro sees next.
 // - Brief outages are not a refusal (founder-locked 2026-11-06): a thrown
 //   fetch, HTTP 5xx, HTTP 408 or a malformed success body keep the session and
 //   retry after 10 s, then 20 s, then 30 s (staying at 30 s) until an ok, which
@@ -2596,9 +2654,9 @@ function havenMetersBetween(a, b) {
 }
 
 // One sending session for one job. deps: { send(jobId, fix) -> Promise<result>,
-// now(), setTimer(fn, ms) -> id, clearTimer(id), onStop(code) }.
+// now(), setTimer(fn, ms) -> id, clearTimer(id), onStop(code, result) }.
 // result: { state: "ok" } | { state: "rate_limited", retryAfterS } |
-//         { state: "stop", error } | { state: "retry" }.
+//         { state: "skip" } | { state: "stop", error, reason? } | { state: "retry" }.
 function havenCreateLiveSender(jobId, deps) {
   const now = deps.now || (() => Date.now());
   const setTimer = deps.setTimer || ((fn, ms) => setTimeout(fn, ms));
@@ -2611,11 +2669,11 @@ function havenCreateLiveSender(jobId, deps) {
     if (timer != null) clearTimer(timer);
     timer = setTimer(() => { timer = null; pump(); }, Math.max(0, ms));
   }
-  function stop(code) {
+  function stop(code, res) {
     if (stopped) return;
     stopped = true; latest = null; lastSent = null;
     if (timer != null) { clearTimer(timer); timer = null; }
-    if (code && typeof deps.onStop === "function") deps.onStop(code);
+    if (code && typeof deps.onStop === "function") deps.onStop(code, res || null);
   }
   function pump() {
     if (stopped || inFlight || !latest) return;
@@ -2649,7 +2707,10 @@ function havenCreateLiveSender(jobId, deps) {
         const s = Number(r.retryAfterS);
         holdUntil = now() + 1000 * (Number.isFinite(s) && s > 0 ? s : HAVEN_LIVE_RATE_LIMIT_DEFAULT_S);
         lastAttemptAt = 0; // the server's wait replaces the 10 s spacing
-      } else if (r.state === "stop") { stop(r.error || "stopped"); return; }
+      } else if (r.state === "skip") {
+        // The server refused this point (invalid_point): drop it, keep the session.
+        if (latest === fix) latest = null;
+      } else if (r.state === "stop") { stop(r.error || "stopped", r); return; }
       else { // retry: brief outage, back off 10 s, 20 s, 30 s, 30 s...
         holdUntil = now() + HAVEN_LIVE_RETRY_WAITS_MS[Math.min(failStreak, HAVEN_LIVE_RETRY_WAITS_MS.length - 1)];
         failStreak++;
@@ -2681,6 +2742,327 @@ function havenCreateLiveSender(jobId, deps) {
   };
 }
 
+// Live-location sessions (MIG-0037) for the Pro app. Founder decisions
+// 2026-11-12 (t675u) and the 30-minute cutoff (4:51 PM ET); directive
+// 2026-11-28. Contract: Customer repo
+// supabase/contracts/LIVE_LOCATION_SESSION_CONTRACT.md at PR #99 b02ad290
+// (sha256 e31b08ae…).
+//
+// What this file owns
+// - Where the session id lives: the iOS Keychain (this device only, after first
+//   unlock, never synced) or Android Keystore-encrypted storage, through the
+//   SecureStorage native plugin (@aparajita/capacitor-secure-storage 8.0.1),
+//   keyed by user and job. The web (PWA) build keeps it in memory only. Never
+//   localStorage, never logged, never on a URL.
+// - When start / resume / stop are called (contract §2), and what each answer
+//   means (§3). The update loop itself stays in pro_live_location.js.
+//
+// The rules this enforces on the client (contract §4, client duties)
+// - start only after THIS device's successful Driving to Job (claim).
+// - resume only from the "Resume location sharing" tap.
+// - Never start or resume because the app opened, the Pro signed in, the token
+//   refreshed, permission came back or a call failed.
+// - After a restart, continue with a stored session for this user and job; the
+//   server decides whether it is still valid.
+// - Stop, revoke, sign-out, account switch, job end, not_found,
+//   tracking_not_active and session_stopped delete the stored id.
+// - Sign-out: stop({}) (about 3 s, one retry) before signOut().
+
+const HAVEN_LIVE_SESSION_KEY_PREFIX = "haven.live.v1.";
+const HAVEN_LIVE_SESSION_IOS_ACCESS = 3; // kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+const HAVEN_LIVE_START_RETRY_MS = [2000, 5000, 10000, 30000]; // then stays at 30 s
+const HAVEN_LIVE_STOP_RETRY_MS = [2000, 5000, 10000, 30000, 60000]; // then stays at 60 s
+const HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS = 3000;
+const HAVEN_LIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+// Notice copy (the locked "Sharing your location…" line is HAVEN_LIVE_NOTICE).
+const HAVEN_LIVE_STARTING = "Turning on location sharing…";
+const HAVEN_LIVE_OFF = "Location sharing is off. The customer can't see where you are.";
+const HAVEN_LIVE_EXPIRED = "Location sharing stopped because no location was sent for 30 minutes.";
+const HAVEN_LIVE_RESUME_FAILED = "Couldn't turn location sharing back on. Check your connection and try again.";
+const HAVEN_LIVE_RESUME_LABEL = "Resume location sharing";
+const HAVEN_LIVE_STOP_LABEL = "Stop sharing";
+
+function havenLiveSessionId(v) {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return HAVEN_LIVE_SESSION_UUID.test(s) ? s : null;
+}
+function havenLiveSessionKey(userId, jobId) {
+  const u = havenLiveSessionId(userId), j = havenLiveSessionId(jobId);
+  return u && j ? HAVEN_LIVE_SESSION_KEY_PREFIX + u + "." + j : null;
+}
+function havenLiveSessionUserPrefix(userId) {
+  const u = havenLiveSessionId(userId);
+  return u ? HAVEN_LIVE_SESSION_KEY_PREFIX + u + "." : null;
+}
+
+// ── Where the session id is kept ────────────────────────────────────────────
+// plugin: the SecureStorage native plugin, or null (web build, tests): memory.
+// Every method resolves, never rejects; a native error falls back to memory for
+// this run only (sharing goes on; it just can't be recovered after a restart).
+function havenCreateLiveSessionStore(plugin) {
+  const mem = new Map(); // key -> session id (memory build, and native fallback)
+  const native = plugin && typeof plugin.internalSetItem === "function" ? plugin : null;
+  async function nGet(key) {
+    const out = await native.internalGetItem({ prefixedKey: key, sync: false });
+    return out && typeof out.data === "string" ? out.data : null;
+  }
+  async function nKeys(prefix) {
+    const out = await native.internalGetPrefixedKeys({ prefix, sync: false });
+    return out && Array.isArray(out.keys) ? out.keys.filter(k => typeof k === "string") : [];
+  }
+  async function nRemove(key) { await native.internalRemoveItem({ prefixedKey: key, sync: false }); }
+  async function allKeys(prefix) {
+    let keys = [];
+    if (native) { try { keys = await nKeys(prefix); } catch (e) { keys = []; } }
+    mem.forEach((v, k) => { if (k.startsWith(prefix) && !keys.includes(k)) keys.push(k); });
+    return keys;
+  }
+  async function removeKey(key) {
+    mem.delete(key);
+    if (native) { try { await nRemove(key); } catch (e) {} }
+  }
+  return {
+    kind: native ? "secure" : "memory",
+    async get(userId, jobId) {
+      const key = havenLiveSessionKey(userId, jobId);
+      if (!key) return null;
+      if (mem.has(key)) return mem.get(key);
+      if (!native) return null;
+      try { return havenLiveSessionId(await nGet(key)); } catch (e) { return null; }
+    },
+    async set(userId, jobId, sessionId) {
+      const key = havenLiveSessionKey(userId, jobId), sid = havenLiveSessionId(sessionId);
+      if (!key || !sid) return false;
+      if (native) {
+        try {
+          await native.internalSetItem({ prefixedKey: key, data: sid, sync: false, access: HAVEN_LIVE_SESSION_IOS_ACCESS });
+          mem.delete(key);
+          return true;
+        } catch (e) { /* fall back to memory for this run */ }
+      }
+      mem.set(key, sid);
+      return true;
+    },
+    async remove(userId, jobId) {
+      const key = havenLiveSessionKey(userId, jobId);
+      if (key) await removeKey(key);
+    },
+    // Job ids with a stored session for this user.
+    async jobsForUser(userId) {
+      const prefix = havenLiveSessionUserPrefix(userId);
+      if (!prefix) return [];
+      return (await allKeys(prefix)).map(k => k.slice(prefix.length)).filter(j => !!havenLiveSessionId(j));
+    },
+    async removeAllForUser(userId) {
+      const prefix = havenLiveSessionUserPrefix(userId);
+      if (!prefix) return;
+      for (const k of await allKeys(prefix)) await removeKey(k);
+    },
+    // Account switch / a new sign-in: entries of any other user are deleted unread.
+    async removeAllExcept(userId) {
+      const keep = havenLiveSessionUserPrefix(userId);
+      for (const k of await allKeys(HAVEN_LIVE_SESSION_KEY_PREFIX)) if (!keep || !k.startsWith(keep)) await removeKey(k);
+    },
+  };
+}
+
+// ── The session controller ──────────────────────────────────────────────────
+// One en-route job at a time (the app allows one active job). deps:
+//   start(jobId) / resume(jobId) -> Promise<result>, stop(jobIdOrNull) -> Promise<result>
+//     result: { state: "ok", sessionId? } | { state: "refused", error, reason? } | { state: "retry" }
+//   store (havenCreateLiveSessionStore), onChange(snapshot), onNotFound(jobId),
+//   setTimer(fn, ms), clearTimer(id) (tests).
+// Phases: idle (no en-route job of mine) · checking (reading the stored id) ·
+//   starting (Driving to Job → start) · sharing (a session id is in hand) ·
+//   resuming (the Resume tap) · off (no session; Resume offered) ·
+//   ended (no session and no Resume: the job is not mine / not en_route / signed-out token).
+function havenCreateLiveSessionController(deps) {
+  const d = deps || {};
+  const setTimer = d.setTimer || ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = d.clearTimer || (id => clearTimeout(id));
+  const store = d.store || havenCreateLiveSessionStore(null);
+  let gen = 0;            // bumps on user change, job change and sign-out: late answers are ignored
+  let userId = null, jobId = null, phase = "idle", reason = null, sessionId = null;
+  let claimedJobId = null; // this device's successful Driving to Job, waiting for its en_route job
+  let startTimer = null, startFails = 0;
+  let stopTimer = null, stopFails = 0, stopToken = 0;
+  let queue = Promise.resolve(); // start / resume / stop run one at a time, in order
+
+  function emit() { if (typeof d.onChange === "function") { try { d.onChange({ jobId, phase, reason }); } catch (e) {} } }
+  function set(p, r) { phase = p; reason = r || null; emit(); }
+  function serial(fn) {
+    const run = queue.then(fn, fn);
+    queue = run.then(() => {}, () => {});
+    return run;
+  }
+  function clearStart() { if (startTimer != null) { clearTimer(startTimer); startTimer = null; } startFails = 0; }
+  function clearStop() { if (stopTimer != null) { clearTimer(stopTimer); stopTimer = null; } stopFails = 0; stopToken++; }
+  function forget() { sessionId = null; }
+  const safe = async (p) => { try { return (await p) || { state: "retry" }; } catch (e) { return { state: "retry" }; } };
+
+  // A refusal that ends this job's sharing for good (no Resume).
+  function endedBy(error) { return error === "not_found" || error === "tracking_not_active"; }
+
+  async function runStart(myGen, job) {
+    const res = await serial(() => safe(d.start(job)));
+    if (myGen !== gen || phase !== "starting" || jobId !== job) {
+      // Stopped, signed out or moved on while start was on its way: if it opened
+      // a session, the stop queued behind it (or sign-out's stop({})) ends it.
+      return;
+    }
+    if (res.state === "ok" && havenLiveSessionId(res.sessionId)) {
+      clearStart();
+      sessionId = havenLiveSessionId(res.sessionId);
+      await store.set(userId, job, sessionId);
+      if (myGen !== gen) return;
+      set("sharing", "started");
+      return;
+    }
+    if (res.state === "refused") {
+      clearStart();
+      if (endedBy(res.error)) { set("ended", res.error); if (res.error === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job); return; }
+      if (res.error === "session_stopped") { set("off", "stopped"); return; }
+      set(res.error === "not_authenticated" ? "ended" : "off", res.error || "refused");
+      return;
+    }
+    // Brief outage: the same start call again (contract §3), while still starting.
+    const wait = HAVEN_LIVE_START_RETRY_MS[Math.min(startFails, HAVEN_LIVE_START_RETRY_MS.length - 1)];
+    startFails++;
+    startTimer = setTimer(() => { startTimer = null; if (myGen === gen && phase === "starting" && jobId === job) runStart(myGen, job); }, wait);
+  }
+
+  // stop({p_job_id}) after an explicit stop or a revoke: idempotent, retried with
+  // backoff while this user is signed in and nothing newer happened (a Resume).
+  function runStop(job, user, token) {
+    serial(() => safe(d.stop(job))).then(res => {
+      if (token !== stopToken || user !== userId) return; // a Resume or sign-out took over
+      if (res.state === "ok" || (res.state === "refused" && res.error !== "not_authenticated")) { stopFails = 0; return; }
+      const wait = HAVEN_LIVE_STOP_RETRY_MS[Math.min(stopFails, HAVEN_LIVE_STOP_RETRY_MS.length - 1)];
+      stopFails++;
+      stopTimer = setTimer(() => { stopTimer = null; if (token === stopToken && user === userId) runStop(job, user, token); }, wait);
+    });
+  }
+
+  function leaveJob() {
+    // The job left en_route / was taken away / the list changed: the server has
+    // already ended its session (contract §2: Arrived, cancel, release, reassign).
+    const job = jobId, user = userId;
+    gen++;
+    clearStart();
+    forget();
+    if (claimedJobId === job) claimedJobId = null;
+    if (user && job) store.remove(user, job);
+  }
+
+  return {
+    // The signed-in user (null when signed out). Another user: everything of the
+    // old one is dropped, and entries of other users are deleted unread.
+    setUser(next) {
+      const u = havenLiveSessionId(next);
+      if (u === userId) return;
+      gen++; clearStart(); clearStop(); forget();
+      userId = u; jobId = null; claimedJobId = null;
+      set("idle");
+      if (u) store.removeAllExcept(u);
+    },
+    // This device's claim succeeded (Driving to Job). Call before the job shows as en_route.
+    claimSucceeded(job) {
+      const j = havenLiveSessionId(job);
+      if (!j || !userId) return;
+      claimedJobId = j;
+      if (jobId === j && (phase === "checking" || phase === "off" || phase === "idle")) {
+        const myGen = ++gen; clearStart(); set("starting"); runStart(myGen, j);
+      }
+    },
+    // The en-route, backend-claimed job of this Pro (or null).
+    setJob(next) {
+      const j = havenLiveSessionId(next);
+      if (j === jobId) return;
+      if (jobId) leaveJob();
+      jobId = j;
+      if (!j || !userId) { set("idle"); return; }
+      const myGen = ++gen;
+      if (claimedJobId === j) { claimedJobId = null; set("starting"); runStart(myGen, j); return; }
+      // Relaunch, sign-in, reload: never start. Continue a stored session, or offer Resume.
+      set("checking");
+      const user = userId;
+      store.get(user, j).then(sid => {
+        if (myGen !== gen || jobId !== j || user !== userId || phase !== "checking") return;
+        if (sid) { sessionId = sid; set("sharing", "restored"); }
+        else set("off", "no_session");
+      });
+    },
+    // The update loop ended with a refusal (pro_live_location.js onStop).
+    senderStopped(code, res) {
+      if (!jobId || phase !== "sharing") return;
+      const job = jobId;
+      forget();
+      if (code === "not_authenticated") { set("ended", "not_authenticated"); return; } // the sign-in is gone; sign-out cleanup deletes it
+      store.remove(userId, job);
+      if (endedBy(code)) { set("ended", code); if (code === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job); return; }
+      const expired = code === "session_stopped" && res && res.reason === "expired";
+      set("off", expired ? "expired" : code === "session_stopped" ? "stopped" : (code || "stopped"));
+    },
+    // "Stop sharing" tap (kind "explicit") or permission revoked (kind "permission").
+    stopSharing(kind) {
+      if (!jobId || !userId) return;
+      if (phase === "ended" || phase === "idle") return;
+      const job = jobId, user = userId;
+      gen++; clearStart(); clearStop();
+      if (claimedJobId === job) claimedJobId = null;
+      forget();
+      store.remove(user, job); // at once, even if the call below fails
+      set("off", kind === "permission" ? "permission" : "explicit");
+      runStop(job, user, stopToken);
+    },
+    // The explicit "Resume location sharing" tap. Nothing else calls this.
+    resumeTap() {
+      if (!jobId || !userId || phase !== "off") return false;
+      const job = jobId, user = userId, myGen = ++gen;
+      clearStart(); clearStop(); // a pending stop retry must not end the new session
+      set("resuming");
+      serial(() => safe(d.resume(job))).then(async res => {
+        if (myGen !== gen || jobId !== job || user !== userId || phase !== "resuming") return;
+        if (res.state === "ok" && havenLiveSessionId(res.sessionId)) {
+          sessionId = havenLiveSessionId(res.sessionId);
+          await store.set(user, job, sessionId);
+          if (myGen !== gen) return;
+          set("sharing", "resumed");
+          return;
+        }
+        if (res.state === "refused" && endedBy(res.error)) { set("ended", res.error); if (res.error === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job); return; }
+        if (res.state === "refused" && res.error === "not_authenticated") { set("ended", "not_authenticated"); return; }
+        set("off", "resume_failed"); // brief outage or anything else: the Pro may tap again
+      });
+      return true;
+    },
+    // Sign-out (contract §2): forget and delete this user's ids, then stop({})
+    // (about 3 s, one retry on a brief outage). Resolves either way: a failed stop
+    // never blocks sign-out.
+    async signOut() {
+      const user = userId;
+      gen++; clearStart(); clearStop(); forget();
+      jobId = null; claimedJobId = null;
+      set("idle");
+      if (!user) return;
+      await store.removeAllForUser(user);
+      const once = () => Promise.race([
+        safe(d.stop(null)),
+        new Promise(r => setTimer(() => r({ state: "retry" }), HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS)),
+      ]);
+      const first = await serial(once);
+      if (first.state === "retry") await serial(once);
+    },
+    // The id to send with, only while sharing this job.
+    sessionFor(job) {
+      const j = havenLiveSessionId(job);
+      return phase === "sharing" && j && j === jobId ? sessionId : null;
+    },
+    snapshot() { return { jobId, phase, reason }; },
+    storeKind() { return store.kind; },
+  };
+}
 // Haven Pro native app (Capacitor) — background location spike. Founder approved
 // 2026-11-10 as a limited prototype (draft only; not for store distribution).
 //
@@ -3824,15 +4206,17 @@ function HavenProApp() {
     if (signOutInFlight.current || authBusy || !authSession) return;
     signOutInFlight.current = true;
     setAuthBusy(true);
-    // Sign-out order (Quagon review): (1) stop the live sender, (2) end the
-    // location watch (native session included), (3) let a send already on its
-    // way finish (3 s at most), (4) [no stop-sharing RPC: founder 2026-11-11,
-    // the Customer sees "paused" after 5 min], (5) sign out. Steps 1–3 never
-    // block sign-out.
+    // Sign-out order (Quagon review + 0037 contract §2): (1) stop the live
+    // sender, (2) end the location watch (native session included), (3) let a
+    // send already on its way finish (3 s at most), (4) delete this Pro's stored
+    // session ids and call pro_stop_live_location({}) (about 3 s, one retry), so
+    // the Customer's point goes at once, (5) sign out. Steps 1–4 never block
+    // sign-out.
     const sender = liveSenderRef.current;
     try { stopLiveSharing(); } catch (e) {}
     try { endLocationWatch(); } catch (e) {}
     try { if (sender && typeof sender.idle === "function") await sender.idle(3000); } catch (e) {}
+    try { await liveSessionRef.current.signOut(); } catch (e) {}
     let result;
     try {
       result = await havenAuthSignOut();
@@ -4227,6 +4611,8 @@ function HavenProApp() {
       setAccountStatus("signed_in");
     }
   }
+  const reloadActiveJobsRef = useRef(null);
+  reloadActiveJobsRef.current = reloadActiveJobs; // 0037 not_found: refetch the job
   useEffect(() => {
     if (getSupabaseConfig() && authSession && authSession.id) {
       reloadActiveJobs();
@@ -4538,45 +4924,71 @@ function HavenProApp() {
   // through pro_update_live_location and kept nowhere else.
   const liveSenderRef = useRef(null);
   const lastPositionRef = useRef(null); // latest device fix, memory only; dropped on deny / watch end / sign-out
-  const liveStoppedJobRef = useRef(null); // job id whose sharing the server ended
-  const [liveStoppedJobId, setLiveStoppedJobId] = useState(null); // same, for the watch below
   const [liveRestartTick, setLiveRestartTick] = useState(0); // bumped when a sign-out failed
+  // 0037 sharing sessions (pro_live_session.js): start only after this device's
+  // Driving to Job, resume only from the Resume tap, a restart continues a stored
+  // session (Keychain / Keystore in the native app, memory in the browser).
+  const [liveSession, setLiveSession] = useState({ jobId: null, phase: "idle", reason: null });
+  const liveSessionRef = useRef(null);
+  if (liveSessionRef.current == null) {
+    liveSessionRef.current = havenCreateLiveSessionController({
+      store: havenCreateLiveSessionStore(havenIsNativeApp() ? havenNativePlugin("SecureStorage") : null),
+      start: proStartLiveLocation,
+      resume: proResumeLiveLocation,
+      stop: proStopLiveLocation,
+      onChange: snap => setLiveSession(snap),
+      onNotFound: () => { if (reloadActiveJobsRef.current) reloadActiveJobsRef.current(); },
+    });
+  }
   const [nativeNotificationsOff, setNativeNotificationsOff] = useState(havenNativeNotificationsAreOff());
   useEffect(() => havenOnNativeNotificationsChange(setNativeNotificationsOff), []);
   const [liveShare, setLiveShare] = useState({ jobId: null, state: "off" }); // off | sharing | stopped
   const [locationDenied, setLocationDenied] = useState(false);
   const liveShareJob = authSession ? activeJobs.find(j => havenLiveShareEligible(j, !!getSupabaseConfig())) : null;
   const liveShareJobId = liveShareJob ? String(liveShareJob.id) : null;
+  const liveUserId = authSession ? (authSession.id || null) : null;
   function stopLiveSharing() {
     if (liveSenderRef.current) { liveSenderRef.current.stop(); liveSenderRef.current = null; }
     setLiveShare({ jobId: null, state: "off" });
   }
+  // The session follows the signed-in Pro and their en-route job. A job that
+  // leaves en_route or is taken away ends its session (the server already did).
   useEffect(() => {
-    if (!liveShareJobId) { liveStoppedJobRef.current = null; setLiveStoppedJobId(null); stopLiveSharing(); return; }
-    if (locationDenied) { stopLiveSharing(); return; } // no permission: nothing is sent
-    if (liveStoppedJobRef.current === liveShareJobId) return; // the server already ended it
-    if (liveSenderRef.current && liveSenderRef.current.jobId === liveShareJobId) return;
+    const ctl = liveSessionRef.current;
+    ctl.setUser(liveUserId);
+    ctl.setJob(liveShareJobId);
+  }, [liveUserId, liveShareJobId, liveRestartTick]);
+  const liveSessionId = liveShareJobId ? liveSessionRef.current.sessionFor(liveShareJobId) : null;
+  // One sender per session id: a resume (new id) gets a new sender.
+  useEffect(() => {
+    if (!liveShareJobId || !liveSessionId || locationDenied) { stopLiveSharing(); return; } // no session or no permission: nothing is sent
+    const cur = liveSenderRef.current;
+    if (cur && cur.jobId === liveShareJobId && cur.sessionId === liveSessionId) return;
     stopLiveSharing();
     if (HAVEN_NATIVE_SPIKE_DIAGNOSTICS) havenDiagReset();
-    const sender = havenCreateLiveSender(liveShareJobId, {
-      send: HAVEN_NATIVE_SPIKE_DIAGNOSTICS ? havenDiagWrapSend(sendProLiveLocation) : sendProLiveLocation,
-      onStop: () => {
-        // A real server refusal: sharing for this job is over. The background
-        // watch ends too (Quagon V2); a foreground-only watch keeps the
-        // "I've Arrived" check working until the job leaves en_route.
-        liveStoppedJobRef.current = liveShareJobId;
-        setLiveStoppedJobId(liveShareJobId);
+    const sid = liveSessionId, jid = liveShareJobId;
+    const send = (jobId, fix) => sendProLiveLocation(jobId, sid, fix);
+    const sender = havenCreateLiveSender(jid, {
+      send: HAVEN_NATIVE_SPIKE_DIAGNOSTICS ? havenDiagWrapSend(send) : send,
+      onStop: (code, res) => {
+        // A real server refusal: this session is over. The session controller
+        // decides whether the Pro sees Resume (session_stopped, expiry) or not
+        // (the job is no longer theirs / en_route). The background watch ends too
+        // (Quagon V2); a foreground-only watch keeps the "I've Arrived" check
+        // working until the job leaves en_route.
         if (liveSenderRef.current === sender) liveSenderRef.current = null;
-        setLiveShare({ jobId: liveShareJobId, state: "stopped" });
+        setLiveShare({ jobId: jid, state: "stopped" });
+        liveSessionRef.current.senderStopped(code, res);
       },
     });
+    sender.sessionId = sid;
     liveSenderRef.current = sender;
-    setLiveShare({ jobId: liveShareJobId, state: "sharing" });
+    setLiveShare({ jobId: jid, state: "sharing" });
     // Start from a fix that arrived just before this session existed (e.g. the fix
     // that showed permission is back), only if it is under 30 s old.
     const last = lastPositionRef.current;
     if (last && typeof last.timestamp === "number" && Date.now() - last.timestamp < 30000) sender.onPosition(last);
-  }, [liveShareJobId, locationDenied, liveRestartTick]);
+  }, [liveShareJobId, liveSessionId, locationDenied, liveRestartTick]);
   useEffect(() => () => { if (liveSenderRef.current) liveSenderRef.current.stop(); }, []);
 
   // Live location — only watched while a job is actually en_route, to gate
@@ -4600,7 +5012,8 @@ function HavenProApp() {
   // Background tracking only while this Pro's location is actually being
   // shared for a job: not for a SIM job, not after the server ended sharing,
   // not without permission. Otherwise the watch is foreground-only.
-  const wantBackgroundLocation = !!liveShareJobId && liveStoppedJobId !== liveShareJobId && !locationDenied;
+  const wantBackgroundLocation = !!liveShareJobId && !locationDenied && liveSession.jobId === liveShareJobId
+    && (liveSession.phase === "starting" || liveSession.phase === "resuming" || liveSession.phase === "sharing");
   // After a permission denial the watch stays off until the Pro comes back to
   // the app (they may have changed the setting), so a denied Android plugin
   // can't keep a "Sharing…" notification up (Quagon V5).
@@ -4636,6 +5049,9 @@ function HavenProApp() {
           // sender first (drops its cached fix), end the watch itself, then say
           // so. Nothing is sent; the watch comes back when the Pro returns.
           if (liveSenderRef.current) { liveSenderRef.current.stop(); liveSenderRef.current = null; }
+          // 0037: a revoke ends the session (stop RPC, stored id deleted). When
+          // permission returns nothing restarts it: the Pro sees Resume.
+          liveSessionRef.current.stopSharing("permission");
           geo.clearWatch(watchId);
           locationWatchRef.current = null;
           locationGeoRef.current = null;
@@ -4834,6 +5250,8 @@ function HavenProApp() {
           return;
         }
         backendClaimed = true;
+        // Driving to Job succeeded on this device: the one automatic start (0037).
+        liveSessionRef.current.claimSucceeded(job.id);
       } finally {
         setAcceptingJobId(null);
       }
@@ -5815,23 +6233,48 @@ function HavenProApp() {
   }
 
 
-  // Notice, not a switch: sharing runs until Arrived / the job leaves en_route /
-  // sign-out / the server ends it. Without OS location permission nothing is sent.
+  // Sharing notice (0037). Driving to Job turns sharing on; it runs until
+  // Arrived / the job leaves en_route / sign-out / "Stop sharing" / a revoke /
+  // the server ends it. After a stop, a revoke or an expiry the Pro sees
+  // "Resume location sharing", and only that tap turns it back on. Without OS
+  // location permission nothing is sent.
   function liveShareNotice(job) {
     if (!havenLiveShareEligible(job, !!getSupabaseConfig())) return null;
     const id = String(job.id);
     const noGeo = !havenLocationApi();
-    const text = locationDenied || noGeo ? HAVEN_LIVE_NO_PERMISSION
-      : liveShare.jobId === id && liveShare.state === "stopped" ? HAVEN_LIVE_STOPPED
-      : HAVEN_LIVE_NOTICE;
-    const sharing = text === HAVEN_LIVE_NOTICE;
+    const ls = liveSession.jobId === id ? liveSession : { phase: "checking", reason: null };
+    const senderStopped = liveShare.jobId === id && liveShare.state === "stopped";
+    let state, text;
+    if (locationDenied || noGeo) { state = "no-permission"; text = HAVEN_LIVE_NO_PERMISSION; }
+    else if (ls.phase === "sharing" && !senderStopped) { state = "sharing"; text = HAVEN_LIVE_NOTICE; }
+    else if (ls.phase === "starting" || ls.phase === "resuming" || ls.phase === "checking") { state = "starting"; text = HAVEN_LIVE_STARTING; }
+    else if (ls.phase === "off") {
+      state = "off";
+      text = ls.reason === "expired" ? HAVEN_LIVE_EXPIRED : ls.reason === "resume_failed" ? HAVEN_LIVE_RESUME_FAILED : HAVEN_LIVE_OFF;
+    } else { state = "stopped"; text = HAVEN_LIVE_STOPPED; }
+    const sharing = state === "sharing";
+    // Resume only while the job is still en_route and this Pro's, with permission.
+    const canResume = ls.phase === "off" && !locationDenied && !noGeo;
+    const linkBtn = { border: "none", background: "transparent", padding: "6px 0 0", fontSize: 13, fontWeight: 800, fontFamily: FONT, cursor: "pointer", textDecoration: "underline" };
     const notice = (
-      <div data-testid="live-share-notice" data-live-state={sharing ? "sharing" : (text === HAVEN_LIVE_STOPPED ? "stopped" : "no-permission")} role="status"
-        style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }}>
-        <span aria-hidden="true" style={{ fontSize: 16 }}>{sharing ? "📡" : "⚠️"}</span>
-        <span style={{ fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 }}>{text}</span>
+      <div data-testid="live-share-notice" data-live-state={state} role="status"
+        style={{ display: "flex", alignItems: "flex-start", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }}>
+        <span aria-hidden="true" style={{ fontSize: 16 }}>{sharing ? "📡" : state === "starting" ? "⏳" : "⚠️"}</span>
+        <span style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+          <span style={{ fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 }}>{text}</span>
+          {sharing && (
+            <button type="button" data-testid="live-share-stop" onClick={() => liveSessionRef.current.stopSharing("explicit")}
+              style={{ ...linkBtn, color: T.pgd }}>{HAVEN_LIVE_STOP_LABEL}</button>
+          )}
+        </span>
       </div>
     );
+    const resume = canResume ? (
+      <button type="button" data-testid="live-share-resume" onClick={() => liveSessionRef.current.resumeTap()}
+        style={{ width: "100%", padding: "13px 16px", marginTop: -4, marginBottom: 12, borderRadius: 14, border: "none", background: T.pg, color: "#fff", fontSize: 15, fontWeight: 800, fontFamily: FONT, cursor: "pointer" }}>
+        {HAVEN_LIVE_RESUME_LABEL}
+      </button>
+    ) : null;
     // Android 13+, notifications refused: sharing still runs; say the notification is hidden.
     const notifWarn = sharing && nativeNotificationsOff ? (
       <div data-testid="live-share-notifications-off" role="status"
@@ -5840,8 +6283,8 @@ function HavenProApp() {
       </div>
     ) : null;
     // Native spike build only: counts and times (never coordinates) for device testing.
-    if (!(HAVEN_NATIVE_SPIKE_DIAGNOSTICS && havenIsNativeApp())) return <>{notice}{notifWarn}</>;
-    return <>{notice}{notifWarn}<HavenLiveDiagPanel T={T} font={FONT} /></>;
+    if (!(HAVEN_NATIVE_SPIKE_DIAGNOSTICS && havenIsNativeApp())) return <>{notice}{resume}{notifWarn}</>;
+    return <>{notice}{resume}{notifWarn}<HavenLiveDiagPanel T={T} font={FONT} /></>;
   }
 
   function formatElapsed(ms) {

@@ -521,21 +521,37 @@ async function fetchAssignedJobDestination(jobId) {
   }
 }
 
-// Live location while Driving to Job (pro_update_live_location, migration 0032).
-// The point travels only in the POST JSON body, never on a URL. Never logged,
-// never stored. No session -> no call. Result for havenCreateLiveSender:
+// Live location while Driving to Job: 0037 sessions (contract at Customer PR #99
+// b02ad290). pro_update_live_location(p_job_id, p_session_id, p_lat, p_lng,
+// p_captured_at): the session id from start / resume goes with every point. The
+// old 4-argument shape is never sent. The point travels only in the POST JSON
+// body, never on a URL. Never logged, never stored. No session -> no call.
+// Result for havenCreateLiveSender:
 //   { state: "ok" } | { state: "rate_limited", retryAfterS } |
-//   { state: "stop", error } (a real refusal: stop sending) |
+//   { state: "skip" } (invalid_point: drop that fix, keep the session) |
+//   { state: "stop", error, reason? } (a real refusal: stop sending) |
 //   { state: "retry" } (brief outage: thrown fetch, 5xx, 408 or a malformed
 //   success body; the sender backs off 10 s / 20 s / 30 s and keeps sharing).
-async function sendProLiveLocation(jobId, fix) {
+async function sendProLiveLocation(jobId, sessionId, fix) {
   const cfg = getSupabaseConfig();
   if (!cfg || !looksLikeUuid(jobId)) return { state: "stop", error: "not_found" };
+  if (!looksLikeUuid(sessionId)) return { state: "stop", error: "session_required" }; // never sent without one
   const actor = await resolveHavenJobWriteAuth(cfg);
   if (!actor.ok || actor.mode !== "session") return { state: "stop", error: "not_authenticated" };
-  const body = { p_job_id: jobId, p_lat: fix.lat, p_lng: fix.lng };
+  const body = { p_job_id: jobId, p_session_id: sessionId, p_lat: fix.lat, p_lng: fix.lng };
   if (typeof fix.capturedAt === "number" && Number.isFinite(fix.capturedAt)) body.p_captured_at = new Date(fix.capturedAt).toISOString();
-  const url = `${cfg.url}/rest/v1/rpc/pro_update_live_location`;
+  const res = await havenLiveRpcPost(cfg, actor, "pro_update_live_location", body);
+  if (res.thrown) return { state: "retry" };
+  return havenMapLiveSendResponse(res.response, res.body);
+}
+
+// One POST to a live-location RPC. Native app: Capacitor's native HTTP (keeps
+// working in the background); browser: fetch. A 401, or a 200 with
+// not_authenticated, refreshes the sign-in once (10 s) and resends the same body
+// (contract §3: same session, never start/resume because of it).
+// -> { thrown: true } | { response, body } (body: the parsed JSON, or undefined).
+async function havenLiveRpcPost(cfg, actor, name, body) {
+  const url = `${cfg.url}/rest/v1/rpc/${name}`;
   const post = async (authorization) => {
     const headers = {
       apikey: actor.headers.apikey,
@@ -543,25 +559,59 @@ async function sendProLiveLocation(jobId, fix) {
       "Content-Type": "application/json",
       Accept: "application/json",
     };
-    // Native app: Capacitor's native HTTP (keeps working in the background; same
-    // URL, headers and JSON body). Browser: fetch, unchanged.
     return typeof havenUseNativeHttp === "function" && havenUseNativeHttp()
       ? await havenNativeHttpPost(url, headers, body)
       : await fetch(url, { method: "POST", headers: headers, body: JSON.stringify(body) });
   };
-  let res;
-  try { res = await post(actor.headers.Authorization); } catch (e) { return { state: "retry" }; }
-  if (res.status === 401) {
+  const readBody = async (r) => { try { return await r.json(); } catch (e) { return undefined; } };
+  let res, parsed;
+  try { res = await post(actor.headers.Authorization); } catch (e) { return { thrown: true }; }
+  parsed = await readBody(res);
+  const lostSignIn = res.status === 401 || (res.status === 200 && parsed && parsed.ok === false && parsed.error === "not_authenticated");
+  if (lostSignIn) {
     // Founder decision 2026-11-11: an expired sign-in mid-drive refreshes the
     // session once (10 s limit) and retries once before sharing stops. A refresh
     // that only timed out or had no network (e.g. a throttled background WebView)
     // is a brief outage (retry), never a silent stop.
     const refreshed = await havenRefreshSessionForLive(HAVEN_LIVE_REFRESH_TIMEOUT_MS);
-    if (!refreshed.ok) return refreshed.definitive ? { state: "stop", error: "not_authenticated" } : { state: "retry" };
-    try { res = await post(`Bearer ${refreshed.token}`); } catch (e) { return { state: "retry" }; }
+    if (!refreshed.ok) return refreshed.definitive ? { response: { status: 401, ok: false }, body: undefined } : { thrown: true };
+    try { res = await post(`Bearer ${refreshed.token}`); } catch (e) { return { thrown: true }; }
+    parsed = await readBody(res);
   }
-  return havenMapLiveSendResponse(res);
+  return { response: res, body: parsed };
 }
+
+// start / resume / stop (0037). jobId null on stop = every job of mine (sign-out).
+// -> { state: "ok", sessionId?, stopped? } | { state: "refused", error, reason? } | { state: "retry" }
+async function havenLiveSessionCall(name, jobId) {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return { state: "refused", error: "not_configured" };
+  if (jobId != null && !looksLikeUuid(jobId)) return { state: "refused", error: "not_found" };
+  const actor = await resolveHavenJobWriteAuth(cfg);
+  if (!actor.ok || actor.mode !== "session") return { state: "refused", error: "not_authenticated" };
+  const res = await havenLiveRpcPost(cfg, actor, name, jobId == null ? {} : { p_job_id: jobId });
+  if (res.thrown) return { state: "retry" };
+  const r = res.response, out = res.body;
+  if (r.status === 401 || r.status === 403) return { state: "refused", error: "not_authenticated" };
+  if (r.status >= 500 || r.status === 408) return { state: "retry" };
+  if (!r.ok) {
+    // Deadlock / serialization failure is worth one more try (contract §2, sign-out).
+    const code = out && typeof out === "object" ? out.code : null;
+    if (code === "40P01" || code === "40001") return { state: "retry" };
+    return { state: "refused", error: "http_" + r.status };
+  }
+  if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
+  if (out.ok === true) {
+    const sid = typeof out.session_id === "string" && looksLikeUuid(out.session_id) ? out.session_id.toLowerCase() : null;
+    if ((name === "pro_start_live_location" || name === "pro_resume_live_location") && !sid) return { state: "retry" };
+    return { state: "ok", sessionId: sid, stopped: out.stopped === true };
+  }
+  if (out.ok === false && typeof out.error === "string" && out.error) return { state: "refused", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
+  return { state: "retry" };
+}
+const proStartLiveLocation = jobId => havenLiveSessionCall("pro_start_live_location", jobId);
+const proResumeLiveLocation = jobId => havenLiveSessionCall("pro_resume_live_location", jobId);
+const proStopLiveLocation = jobId => havenLiveSessionCall("pro_stop_live_location", jobId == null ? null : jobId);
 const HAVEN_LIVE_REFRESH_TIMEOUT_MS = 10000;
 // { ok: true, token } | { ok: false, definitive } — definitive means the
 // session really can't be renewed (signed out, refresh token rejected).
@@ -591,18 +641,22 @@ async function havenRefreshSessionForLive(timeoutMs) {
     if (timer) clearTimeout(timer);
   }
 }
-async function havenMapLiveSendResponse(res) {
+async function havenMapLiveSendResponse(res, parsed) {
   if (res.status === 401 || res.status === 403) return { state: "stop", error: "not_authenticated" };
   if (res.status === 429) return { state: "rate_limited", retryAfterS: null };
   if (res.status >= 500 || res.status === 408) return { state: "retry" };
-  if (!res.ok) return { state: "stop", error: "http_" + res.status };
-  let out = null;
-  try { out = await res.json(); } catch (e) { out = null; }
+  if (!res.ok) {
+    const code = parsed && typeof parsed === "object" ? parsed.message : null;
+    return { state: "stop", error: code === "session_required" ? "session_required" : "http_" + res.status };
+  }
+  let out = parsed;
+  if (out === undefined && typeof res.json === "function") { try { out = await res.json(); } catch (e) { out = null; } }
   if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
   if (out.ok === true) return { state: "ok" };
   if (out.ok !== false || typeof out.error !== "string" || !out.error) return { state: "retry" }; // malformed
   if (out.error === "rate_limited") return { state: "rate_limited", retryAfterS: out.retry_after_s };
-  return { state: "stop", error: out.error };
+  if (out.error === "invalid_point") return { state: "skip" };
+  return { state: "stop", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
 }
 
 // Read the assigned job's current status. null on miss / error (caller fail-closes).
