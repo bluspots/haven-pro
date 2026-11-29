@@ -8,8 +8,9 @@
  *  K. Claim (MIG-0039 client duty): pro_claim_job's own answer stands.
  *     P0002 "job not claimable" (HTTP 500) and a 403 → "no longer available",
  *     never a direct PATCH behind the RPC (that would skip its busy and radius
- *     checks). A network error is not retried as a PATCH. Only a missing RPC
- *     (404) still uses the old direct path.
+ *     checks). A network error is not retried as a PATCH. A missing RPC (404)
+ *     is a failure too: claims use the authoritative RPC only (directive
+ *     2026-11-29). Every case also checks no request touches /rest/v1/jobs.
  *  R. A refused job write (42501 → HTTP 403 from the new triggers) is reported
  *     as { reason: "refused", message } for start work / diagnosis, receipt,
  *     complete and materials request; other failures are unchanged.
@@ -99,7 +100,34 @@ async function claimChecks() {
   {
     const r = recorder({ ok: false, status: 404, json: async () => ({}), text: async () => "missing" });
     const out = await loadAdapter(r.f).claimJobOnSupabase({ id: JOB });
-    ok(out.ok === true && out.mode === "update" && patches(r.hits).length === 1, "K7. only a missing RPC (404) still uses the old direct path");
+    ok(out.ok === false && out.reason === "claim_unavailable" && patches(r.hits).length === 0 && r.hits.length === 1, "K7. a missing RPC (404) is a failure: no direct PATCH, one request only");
+  }
+  {
+    const r = recorder(json(200, [{ id: JOB, status: "en_route", pro_id: "cccccccc-dddd-4eee-8fff-0000000000ff" }]));
+    const out = await loadAdapter(r.f).claimJobOnSupabase({ id: JOB });
+    ok(out.ok === false && out.reason === "already_claimed" && patches(r.hits).length === 0, "K8. a 2xx whose row belongs to another Pro is not success");
+  }
+  {
+    const r = recorder(json(200, []));
+    const out = await loadAdapter(r.f).claimJobOnSupabase({ id: JOB });
+    ok(out.ok === false && out.reason === "already_claimed" && patches(r.hits).length === 0, "K9. a 2xx with no claimed row is not success");
+  }
+  {
+    const r = recorder(json(200, { id: JOB, status: "en_route", pro_id: PRO_ID }));
+    const out = await loadAdapter(r.f).claimJobOnSupabase({ id: JOB });
+    ok(out.ok === true && out.mode === "rpc" && r.hits.length === 1, "K10. a successful RPC claim returning a single object");
+  }
+  {
+    const src = read("backend_adapter.js");
+    const fn = src.slice(src.indexOf("async function claimJobOnSupabase"), src.indexOf("// Statuses at or after arrival."));
+    ok(!/rest\/v1\/jobs/.test(fn) && !/method:\s*"PATCH"/.test(fn), "K11. claimJobOnSupabase has no direct jobs write left in its source");
+    for (const built of ["prototype-pro.html", "index.html"]) {
+      const html = read(built);
+      const at = html.indexOf("async function claimJobOnSupabase");
+      const next = html.slice(at + 10).search(/\n(?:const|let|var|function|async function) /);
+      const b = html.slice(at, next < 0 ? html.length : at + 10 + next);
+      ok(b.length > 100 && !/rest\/v1\/jobs/.test(b) && !/method:\s*"PATCH"/.test(b), "K12. built " + built + ": claim has no direct jobs write");
+    }
   }
 }
 
@@ -200,6 +228,16 @@ async function appChecks() {
     button(w, "Accept Job").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
     await waitFor(w, x => leaf(x).includes("This job is no longer available."), "toast");
     ok(!app.calls.some(c => c.method === "PATCH"), "A1. a P0002 claim: “This job is no longer available.”, and no direct PATCH");
+    w.close();
+  }
+  {
+    const app = await renderApp({ board: true, claim: () => ({ ok: false, status: 404, json: async () => ({}), text: async () => "missing" }) });
+    const w = app.window;
+    await waitFor(w, x => !!button(x, "Accept Job"), "board job");
+    button(w, "Accept Job").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+    await waitFor(w, x => leaf(x).includes("Unable to claim this job right now."), "toast");
+    ok(!app.calls.some(c => c.method === "PATCH") && !app.calls.some(c => /rpc\/pro_start_live_location/.test(c.url)),
+      "A1b. a missing claim RPC (404): “Unable to claim this job right now.”, no direct PATCH, nothing started");
     w.close();
   }
   {

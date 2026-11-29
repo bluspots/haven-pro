@@ -603,7 +603,8 @@ async function claimJobOnSupabase(job) {
     if (res.status === 409) {
       return { ok: false, conflict: true, reason: "conflict" };
     }
-    if (!res.ok && res.status !== 404) {
+    if (!res.ok) {
+      if (res.status === 404) return { ok: false, reason: "claim_unavailable" };
       let err = null;
       try {
         err = await res.json();
@@ -614,59 +615,23 @@ async function claimJobOnSupabase(job) {
       if (code === "P0002" || res.status === 403) return { ok: false, reason: "already_claimed" };
       return { ok: false, reason: "claim_failed:" + res.status };
     }
-    if (res.ok) {
-      let rows = [];
-      try {
-        rows = await res.json();
-      } catch {
-        rows = [];
-      }
-      const list = Array.isArray(rows) ? rows : rows && typeof rows === "object" ? [rows] : [];
-      const landed = list.some(
-        (r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase() && r.status === "en_route" && String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
-      );
-      if (landed) {
-        const row = list.find((r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
-        return { ok: true, mode: "rpc", row: row || null };
-      }
-      return { ok: false, reason: "already_claimed" };
-    }
-  } catch (e) {
-    return { ok: false, reason: "network" };
-  }
-  try {
-    const updUrl = `${cfg.url}/rest/v1/jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.posted&pro_id=is.null`;
-    const res = await fetch(updUrl, {
-      method: "PATCH",
-      headers: {
-        apikey: actor.headers.apikey,
-        Authorization: actor.headers.Authorization,
-        "Content-Type": "application/json",
-        // Return the updated row so we can distinguish 0-row updates deterministically.
-        "Accept": "application/json",
-        "Prefer": "return=representation"
-      },
-      body: JSON.stringify({ status: "en_route", pro_id: actor.proId, accepted_at: (/* @__PURE__ */ new Date()).toISOString() })
-    });
-    if (res.status === 409) {
-      return { ok: false, conflict: true, reason: "conflict" };
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      return { ok: false, reason: `update_failed:${res.status}:${text}` };
-    }
     let rows = [];
     try {
       rows = await res.json();
     } catch {
       rows = [];
     }
-    if (Array.isArray(rows) && rows.length > 0) {
-      return { ok: true, mode: "update", row: rows[0] || null };
+    const list = Array.isArray(rows) ? rows : rows && typeof rows === "object" ? [rows] : [];
+    const landed = list.some(
+      (r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase() && r.status === "en_route" && String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
+    );
+    if (landed) {
+      const row = list.find((r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
+      return { ok: true, mode: "rpc", row: row || null };
     }
     return { ok: false, reason: "already_claimed" };
   } catch (e) {
-    return { ok: false, reason: "network_error" };
+    return { ok: false, reason: "network" };
   }
 }
 const WORK_AFTER_ARRIVAL_STATUSES = /* @__PURE__ */ new Set([

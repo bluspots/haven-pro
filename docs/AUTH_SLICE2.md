@@ -10,7 +10,7 @@ When `getSession()` returns a user id and access token (or that pair is already 
 
 | Call | Identity |
 |---|---|
-| Claim (`pro_claim_job`, then the posted-job PATCH) | `pro_id` = auth uid. Bearer = access token |
+| Claim (`pro_claim_job` only; no direct jobs PATCH since 2026-11-29) | `pro_id` = auth uid (attached by the RPC). Bearer = access token |
 | Arrive | filter `pro_id` = auth uid. Bearer = access token |
 | Diagnosing / `in_progress` (including the receipt → `in_progress` write) | same |
 | Materials request | same |

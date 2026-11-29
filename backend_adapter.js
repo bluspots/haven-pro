@@ -366,7 +366,8 @@ async function claimJobOnSupabase(job) {
   if (!cfg) return { ok: false, reason: "not_configured" }; // never a silent local claim
   const actor = await resolveHavenJobWriteAuth(cfg);
   if (!actor.ok) return { ok: false, reason: actor.reason };
-  // Try RPC first if available (preferred: lets the backend attach the authenticated pro id and enforce RLS/uniques)
+  // Claims go through the authoritative RPC only: the backend attaches the
+  // authenticated pro id and enforces its busy, radius and uniqueness checks.
   try {
     const rpcUrl = `${cfg.url}/rest/v1/rpc/pro_claim_job`;
     let res = await fetch(rpcUrl, {
@@ -383,80 +384,43 @@ async function claimJobOnSupabase(job) {
     if (res.status === 409) {
       return { ok: false, conflict: true, reason: "conflict" };
     }
-    if (!res.ok && res.status !== 404) {
-      // The RPC answered. Its decision stands: no direct PATCH behind its back
-      // (that would skip its busy-Pro and radius checks). MIG-0039 client duty:
-      // P0002 "job not claimable" (PostgREST HTTP 500) — taken, gone, or posted
-      // by this account — and a 403 refusal mean "no longer available".
+    if (!res.ok) {
+      // The RPC is the only claim path. Its decision stands: no direct jobs
+      // PATCH behind its back (that would skip its busy-Pro and radius checks).
+      // MIG-0039 client duty: P0002 "job not claimable" (PostgREST HTTP 500) —
+      // taken, gone, or posted by this account — and a 403 refusal mean
+      // "no longer available". A missing RPC (404) is a failure, not a reason
+      // to write the jobs row directly.
+      if (res.status === 404) return { ok: false, reason: "claim_unavailable" };
       let err = null;
       try { err = await res.json(); } catch (e) { err = null; }
       const code = err && typeof err === "object" ? err.code : null;
       if (code === "P0002" || res.status === 403) return { ok: false, reason: "already_claimed" };
       return { ok: false, reason: "claim_failed:" + res.status };
     }
-    if (res.ok) {
-      // Slice 5: Prefer return=representation. A 2xx with no claimed row is not success.
-      let rows = [];
-      try {
-        rows = await res.json();
-      } catch {
-        rows = [];
-      }
-      const list = Array.isArray(rows) ? rows : (rows && typeof rows === "object" ? [rows] : []);
-      const landed = list.some(
-        (r) =>
-          r &&
-          String(r.id).toLowerCase() === String(job.id).toLowerCase() &&
-          r.status === "en_route" &&
-          String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
-      );
-      if (landed) {
-        const row = list.find(r => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
-        return { ok: true, mode: "rpc", row: row || null };
-      }
-      return { ok: false, reason: "already_claimed" };
-    }
-    // Only a missing RPC (404) falls back to the direct update path below.
-  } catch (e) {
-    // Network error: the claim didn't happen. Never retried as a direct PATCH.
-    return { ok: false, reason: "network" };
-  }
-  // Fallback: direct optimistic UPDATE on posted+unclaimed rows
-  try {
-    const updUrl = `${cfg.url}/rest/v1/jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.posted&pro_id=is.null`;
-    const res = await fetch(updUrl, {
-      method: "PATCH",
-      headers: {
-        apikey: actor.headers.apikey,
-        Authorization: actor.headers.Authorization,
-        "Content-Type": "application/json",
-        // Return the updated row so we can distinguish 0-row updates deterministically.
-        "Accept": "application/json",
-        "Prefer": "return=representation",
-      },
-      body: JSON.stringify({ status: "en_route", pro_id: actor.proId, accepted_at: new Date().toISOString() }),
-    });
-    if (res.status === 409) {
-      return { ok: false, conflict: true, reason: "conflict" };
-    }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      return { ok: false, reason: `update_failed:${res.status}:${text}` };
-    }
-    // With return=representation, a successful update yields the updated row array.
-    // An empty array (or 204/empty) means no rows matched -> already claimed/not claimable.
+    // Slice 5: Prefer return=representation. A 2xx with no claimed row is not success.
     let rows = [];
     try {
       rows = await res.json();
     } catch {
       rows = [];
     }
-    if (Array.isArray(rows) && rows.length > 0) {
-      return { ok: true, mode: "update", row: rows[0] || null };
+    const list = Array.isArray(rows) ? rows : (rows && typeof rows === "object" ? [rows] : []);
+    const landed = list.some(
+      (r) =>
+        r &&
+        String(r.id).toLowerCase() === String(job.id).toLowerCase() &&
+        r.status === "en_route" &&
+        String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
+    );
+    if (landed) {
+      const row = list.find(r => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
+      return { ok: true, mode: "rpc", row: row || null };
     }
     return { ok: false, reason: "already_claimed" };
   } catch (e) {
-    return { ok: false, reason: "network_error" };
+    // Network error: the claim didn't happen. Never retried as a direct PATCH.
+    return { ok: false, reason: "network" };
   }
 }
 

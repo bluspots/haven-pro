@@ -147,7 +147,8 @@ function recordingFetch(rowsFor) {
     hits.push(hit);
     const method = (opts && opts.method) || "GET";
     if (String(url).includes("/rpc/pro_claim_job")) {
-      return { ok: false, status: 404, text: async () => "missing", json: async () => ({}) };
+      // Claims use the RPC only (no direct jobs PATCH fallback, 2026-11-29).
+      return { ok: true, status: 200, json: async () => [{ id: JOB_ID, status: "en_route", pro_id: AUTH_UID }], text: async () => "" };
     }
     const rows = rowsFor ? rowsFor(hit) : [{ id: JOB_ID, status: "en_route" }];
     return { ok: true, status: 200, json: async () => rows, text: async () => "" };
@@ -194,15 +195,12 @@ async function checkSignedInWrites() {
 
   const claim = await api.claimJobOnSupabase({ id: JOB_ID });
   assert.strictEqual(claim.ok, true);
-  assert.strictEqual(claim.mode, "update");
+  assert.strictEqual(claim.mode, "rpc");
   const claimHits = hits.splice(0, hits.length);
-  assert.ok(claimHits.length >= 2, "rpc then patch");
+  assert.strictEqual(claimHits.length, 1, "rpc only, no direct jobs PATCH");
   claimHits.forEach(hit => assertSessionBound(hit, AUTH_UID));
-  const claimPatch = claimHits.find(h => h.opts.method === "PATCH");
-  const claimBody = JSON.parse(claimPatch.opts.body);
-  assert.strictEqual(claimBody.status, "en_route");
-  assert.strictEqual(claimBody.pro_id, AUTH_UID);
-  assert.ok(claimBody.accepted_at);
+  assert.ok(claimHits[0].url.includes("/rpc/pro_claim_job"), "the claim is the RPC");
+  assert.deepStrictEqual(JSON.parse(claimHits[0].opts.body), { job_id: JOB_ID }, "the RPC sets status, pro id and accepted_at server-side");
 
   const job = { id: JOB_ID, backendClaimed: true, status: "en_route" };
   const arrived = await api.patchJobArrivedOnSupabase(job);
@@ -384,8 +382,9 @@ async function checkNoSilentDemoFallback() {
   const api3 = loadAdapter(configuredStorage(), authLib(persisted), persistedFetch);
   const fromStorage = await api3.claimJobOnSupabase({ id: JOB_ID });
   assert.strictEqual(fromStorage.ok, true);
-  const patch = persistedHits.find(h => h.opts.method === "PATCH");
-  assertSessionBound(patch, AUTH_UID);
+  assert.ok(!persistedHits.some(h => h.opts.method === "PATCH"), "claim never writes the jobs row directly");
+  const rpcHit = persistedHits.find(h => h.url.includes("/rpc/pro_claim_job"));
+  assertSessionBound(rpcHit, AUTH_UID);
 }
 
 function checkSources() {

@@ -125,7 +125,8 @@ async function checkAuthBehavior() {
   async function fakeFetch(url, opts) {
     fetches.push({ url: String(url), opts });
     if (String(url).includes("/rpc/pro_claim_job")) {
-      return { ok: false, status: 404, text: async () => "missing", json: async () => ({}) };
+      // Claims use the RPC only (no direct jobs PATCH fallback, 2026-11-29).
+      return { ok: true, status: 200, json: async () => [{ id: jobId, status: "en_route", pro_id: "11111111-1111-4111-8111-111111111111" }], text: async () => "" };
     }
     return { ok: true, status: 200, json: async () => [{ id: jobId, status: "en_route" }], text: async () => "" };
   }
@@ -134,17 +135,17 @@ async function checkAuthBehavior() {
   assert.strictEqual(claiming.getHavenAccessToken(), "access-token-pro");
   const claim = await claiming.claimJobOnSupabase({ id: jobId });
   assert.strictEqual(claim.ok, true);
-  assert.ok(fetches.length >= 2, "rpc then patch");
-  const authUid = "11111111-1111-4111-8111-111111111111";
+  assert.strictEqual(claim.mode, "rpc");
+  assert.ok(fetches.length >= 1, "rpc");
   for (const hit of fetches) {
     assert.strictEqual(hit.opts.headers.Authorization, "Bearer access-token-pro");
     assert.strictEqual(hit.opts.headers.apikey, anon);
     assert.ok(!hit.opts.headers.Authorization.includes(anon), "signed-in job call must not use the anon key as Bearer");
   }
-  const patch = fetches.find(h => h.opts.method === "PATCH");
-  const body = JSON.parse(patch.opts.body);
-  assert.strictEqual(body.pro_id, authUid);
-  assert.notStrictEqual(body.pro_id, "22222222-2222-4222-8222-222222222222");
+  assert.ok(!fetches.some(h => h.opts.method === "PATCH"), "claim never writes the jobs row directly");
+  const rpc = fetches.find(h => h.url.includes("/rpc/pro_claim_job"));
+  const body = JSON.parse(rpc.opts.body);
+  assert.deepStrictEqual(Object.keys(body), ["job_id"], "the RPC attaches the pro id from the JWT; the client sends none");
 
   await claiming.havenAuthSignOut();
   assert.strictEqual(claiming.getHavenAccessToken(), null);
