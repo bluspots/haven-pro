@@ -403,6 +403,7 @@ async function renderApp(opts) {
     if (url.includes(LIVE_PATH)) return opts.live(calls.filter(c => c.url.includes(LIVE_PATH)).length);
     if (url.includes(START_PATH)) return opts.start ? opts.start(calls.filter(c => c.url.includes(START_PATH)).length) : json(200, { ok: true, session_id: SID, started_at: new Date().toISOString() });
     if (url.includes(RESUME_PATH)) return opts.resume ? opts.resume(calls.filter(c => c.url.includes(RESUME_PATH)).length) : json(200, { ok: true, session_id: SID2, started_at: new Date().toISOString() });
+    if (url.includes(STOP_PATH) && opts.stopThrows) throw new TypeError("Failed to fetch");
     if (url.includes(STOP_PATH)) { state.stopsBeforeSignOut = state.session ? (state.stopsBeforeSignOut || 0) + 1 : state.stopsBeforeSignOut; return json(200, { ok: true, stopped: true }); }
     if (url.includes("/rpc/get_assigned_job_destination")) return json(200, DEST_OK);
     if (url.includes("/rpc/jobs_posted_within_radius")) return json(200, opts.board ? [boardRow()] : []);
@@ -420,7 +421,7 @@ async function renderApp(opts) {
     async getSession() { return { data: { session: state.session }, error: null }; },
     async getUser() { return { data: { user: state.session && state.session.user }, error: null }; },
     onAuthStateChange() { return { data: { subscription: { unsubscribe() {} } } }; },
-    async signOut() { state.stopCallsAtSignOut = calls.filter(c => c.url.includes(STOP_PATH)).length; state.session = null; return { error: null }; },
+    async signOut() { state.stopCallsAtSignOut = calls.filter(c => c.url.includes(STOP_PATH)).length; if (opts.signOutFails) return { error: { message: "network" } }; state.session = null; return { error: null }; },
   } }; } };
   const ReactDOM = Object.assign({}, ReactDOMLegacy, ReactDOMClient);
   window.React = React; window.ReactDOM = ReactDOM;
@@ -485,6 +486,25 @@ async function appChecks() {
     ok(app.calls.indexOf(st[0]) < app.calls.indexOf(c), "1. start comes before the first update");
     ok(app.geo.watchers.size === 1, "one location watch (the existing one), not a second");
     noLeaks(app, "claim");
+    w.close();
+  }
+
+  console.log("App: what the Pro sees when Accept Job starts sharing (directive 2026-11-29):");
+  {
+    const app = await renderApp({ board: true, live: () => json(200, { ok: true, received_at: new Date().toISOString() }) });
+    const w = app.window;
+    await waitFor(w, x => leaf(x).includes("Fix leaking faucet"), "board job");
+    ok(app.geo.watchers.size === 0, "U1. before Accept Job: no location watch, so no OS location prompt yet");
+    ok(!/location/i.test(button(w, "Accept Job").closest("div").textContent), "U2. the board card itself says nothing about location (no in-app notice before the tap)");
+    button(w, "Accept Job").dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+    await waitFor(w, () => liveCalls(app.calls).length >= 1, "first live send after the claim");
+    const claim = app.calls.find(c => c.url.includes("/rpc/pro_claim_job"));
+    const start = rpcCalls(app.calls, START_PATH)[0];
+    ok(claim && start && app.calls.indexOf(claim) < app.calls.indexOf(start), "U3. the tap is the only consent step: claim, then pro_start_live_location, no extra dialog");
+    ok(!w.document.querySelector('[role="dialog"]'), "U4. no confirmation dialog appears");
+    ok(app.geo.watchers.size === 1, "U5. the watch (and the first-time OS prompt) begins only after the claim");
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "sharing", "sharing notice");
+    ok(noticeText(w).startsWith(NOTICE) && !!w.document.querySelector('[data-testid="live-share-stop"]'), "U6. the job screen says “" + NOTICE + "” with Stop sharing");
     w.close();
   }
 
@@ -659,6 +679,37 @@ async function appChecks() {
     ok(liveCalls(app.calls).length === n, "9. after sign-out nothing more is sent");
     ok(app.geo.delivered.after === 0, "Fix 2: after sign-out no position reaches the app");
     noLeaks(app, "sign-out");
+    w.close();
+  }
+  console.log("App: a failed sign-out never restarts sharing (directive 2026-11-29):");
+  for (const explicit of [true, false]) {
+    const label = explicit ? "after Stop sharing" : "while sharing";
+    const app = await renderApp({ rows: [activeRow()], live: fastRateLimited, signOutFails: true, stopThrows: true });
+    const w = app.window;
+    await openJobAndResume(app);
+    await waitFor(w, () => liveCalls(app.calls).length >= 2, "sending");
+    if (explicit) {
+      await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-stop"]'), "Stop sharing");
+      w.document.querySelector('[data-testid="live-share-stop"]').dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+      await waitFor(w, x => !!x.document.querySelector('[data-testid="live-share-resume"]'), "Resume after stop");
+    }
+    const resumesBefore = rpcCalls(app.calls, RESUME_PATH).length;
+    clickText(w, /^Profile$/); await sleep(80);
+    await waitFor(w, x => !!button(x, "Sign Out", false), "Sign Out");
+    button(w, "Sign Out", false).click();
+    await waitFor(w, x => !!button(x, "Sign out", true), "confirm");
+    button(w, "Sign out", true).click();
+    await waitFor(w, x => leaf(x).includes("Couldn't sign out. Please try again."), "sign-out failed", 400);
+    ok(!!app.state.session, "S-" + label + ": the sign-out failed and the Pro is still signed in");
+    clickText(w, /My Jobs$/); await sleep(150);
+    clickText(w, /Fix leaking faucet/); await sleep(300);
+    const n = liveCalls(app.calls).length;
+    app.geo.emitAll(pos(FAR)); await sleep(600); app.geo.emitAll(pos(NEAR)); await sleep(900);
+    ok(liveCalls(app.calls).length === n, "S-" + label + ": nothing is sent after the failed sign-out");
+    ok(rpcCalls(app.calls, START_PATH).length === 0 && rpcCalls(app.calls, RESUME_PATH).length === resumesBefore, "S-" + label + ": no start and no resume without the tap");
+    await waitFor(w, x => !!notice(x) && notice(x).getAttribute("data-live-state") === "off" && !!x.document.querySelector('[data-testid="live-share-resume"]'), "off + Resume");
+    ok(true, "S-" + label + ": the notice shows sharing is off, with Resume location sharing");
+    noLeaks(app, "failed sign-out " + label);
     w.close();
   }
 }

@@ -332,6 +332,87 @@ function loadAdapter(fetchImpl, opts = {}) {
   return { api: sandbox.__api, ls, refreshes: () => refreshes };
 }
 
+// Directive 2026-11-29: a failed sign-out (the Pro is still signed in) never
+// restarts sharing, before or after an explicit "Stop sharing".
+async function failedSignOutChecks(L) {
+  console.log("F. Failed sign-out after an intentional stop:");
+  const okStart = sid => ({ state: "ok", sessionId: sid });
+  // Only the claim's own start, ever; no resume without the tap.
+  const neverStarts = t => t.calls.filter(c => c.name === "start").length === 1 && !t.calls.some(c => c.name === "resume");
+  {
+    // Stop sharing; its stop is lost; sign-out's two stop({}) are lost; signOut() fails.
+    const t = makeCtl(L, { start: [okStart(S1)], stop: (n) => (n <= 4 ? { state: "retry" } : { state: "ok" }) });
+    t.ctl.setUser(PRO_A); t.ctl.claimSucceeded(JOB); t.ctl.setJob(JOB); await flush();
+    t.ctl.stopSharing("explicit"); await flush();
+    const p = t.ctl.signOut(); await flush(); await t.clock.advance(3000); await flush(); await p;
+    // The app: signOut() failed → same user, liveRestartTick re-runs setUser + setJob.
+    t.ctl.setUser(PRO_A); t.ctl.setJob(JOB); await flush(20);
+    const snap = t.ctl.snapshot();
+    ok(snap.phase === "off" && t.ctl.sessionFor(JOB) === null, "F1. still signed in after a failed sign-out: off, nothing to send with");
+    ok((await t.store.get(PRO_A, JOB)) === null, "F2. the stored id stays deleted");
+    await t.clock.advance(600000); await flush(20);
+    ok(neverStarts(t) && t.ctl.snapshot().phase === "off", "F3. ten minutes later: still off, no start and no resume (relaunch, refresh and permission don't either)");
+    const stopsAll = t.calls.filter(c => c.name === "stop" && c.arg === null);
+    ok(stopsAll.length >= 3, "F4. stop({}) keeps retrying after both sign-out attempts failed, so the explicit stop still ends on the server");
+    const after = t.calls.length; await t.clock.advance(600000); await flush(20);
+    ok(t.calls.length === after, "F5. once a stop({}) is confirmed, the retries end");
+  }
+  {
+    // Sharing was on (no explicit stop) and sign-out fails: sharing does not come back by itself.
+    const t = makeCtl(L, { start: [okStart(S1)], stop: { state: "retry" } });
+    t.ctl.setUser(PRO_A); t.ctl.claimSucceeded(JOB); t.ctl.setJob(JOB); await flush();
+    const p = t.ctl.signOut(); await flush(); await t.clock.advance(3000); await flush(); await p;
+    t.ctl.setUser(PRO_A); t.ctl.setJob(JOB); await flush(20);
+    await t.clock.advance(120000); await flush(20);
+    ok(t.ctl.snapshot().phase === "off" && t.ctl.sessionFor(JOB) === null && t.calls.filter(c => c.name === "start").length === 1 && !t.calls.some(c => c.name === "resume"),
+      "F6. sharing before a failed sign-out: off with Resume afterwards, never restarted on its own");
+  }
+  {
+    const t = makeCtl(L, { start: [okStart(S1)], stop: { state: "retry" }, resume: [okStart(S2)] });
+    t.ctl.setUser(PRO_A); t.ctl.claimSucceeded(JOB); t.ctl.setJob(JOB); await flush();
+    t.ctl.stopSharing("explicit"); await flush();
+    const p = t.ctl.signOut(); await flush(); await t.clock.advance(3000); await flush(); await p;
+    t.ctl.setUser(PRO_A); t.ctl.setJob(JOB); await flush(20);
+    ok(t.ctl.resumeTap() === true, "F7. after a failed sign-out, the Resume tap is accepted");
+    await flush(20);
+    const stopsBefore = t.calls.filter(c => c.name === "stop").length;
+    await t.clock.advance(600000); await flush(20);
+    ok(t.ctl.snapshot().phase === "sharing" && t.ctl.sessionFor(JOB) === S2 && t.calls.filter(c => c.name === "stop").length === stopsBefore,
+      "F8. Resume opens a new session and no pending stop({}) retry ends it");
+  }
+  {
+    // A successful sign-out (setUser(null)) ends the stop retries: nothing runs signed out.
+    const t = makeCtl(L, { start: [okStart(S1)], stop: { state: "retry" } });
+    t.ctl.setUser(PRO_A); t.ctl.claimSucceeded(JOB); t.ctl.setJob(JOB); await flush();
+    t.ctl.stopSharing("explicit"); await flush();
+    const p = t.ctl.signOut(); await flush(); await t.clock.advance(3000); await flush(); await p;
+    t.ctl.setUser(null); t.ctl.setJob(null); await flush();
+    const n = t.calls.length; await t.clock.advance(600000); await flush(20);
+    ok(t.calls.length === n, "F9. a sign-out that went through cancels the stop retries");
+  }
+  {
+    // A call that never answers can't hold up the Resume tap (15 s cap per call).
+    const t = makeCtl(L, { start: [okStart(S1)], stop: (n) => (n === 1 ? new Promise(() => {}) : { state: "ok" }), resume: [okStart(S2)] });
+    t.ctl.setUser(PRO_A); t.ctl.claimSucceeded(JOB); t.ctl.setJob(JOB); await flush();
+    t.ctl.stopSharing("explicit"); await flush();
+    t.ctl.resumeTap(); await flush(20);
+    ok(t.ctl.snapshot().phase === "resuming", "F10. Resume waits behind a stop still on its way");
+    await t.clock.advance(15000); await flush(20);
+    ok(t.ctl.snapshot().phase === "sharing" && t.ctl.sessionFor(JOB) === S2, "F11. after 15 s the hung stop counts as an outage and Resume goes through");
+  }
+  {
+    // Relaunch after a failed sign-out (same user, same store): no id, so Resume, never a start.
+    const st = L.havenCreateLiveSessionStore(null);
+    const t1 = makeCtl(L, { start: [okStart(S1)], stop: { state: "retry" } }, st);
+    t1.ctl.setUser(PRO_A); t1.ctl.claimSucceeded(JOB); t1.ctl.setJob(JOB); await flush();
+    t1.ctl.stopSharing("explicit"); await flush();
+    const p = t1.ctl.signOut(); await flush(); await t1.clock.advance(3000); await flush(); await p;
+    const t2 = makeCtl(L, {}, st);
+    t2.ctl.setUser(PRO_A); t2.ctl.setJob(JOB); await flush(20);
+    ok(t2.ctl.snapshot().phase === "off" && t2.calls.length === 0, "F12. relaunch after a failed sign-out: off with Resume, no call");
+  }
+}
+
 async function adapterChecks() {
   console.log("A. Adapter (exact RPC shapes, §1 / §3):");
   const fix = { lat: FIX.lat, lng: FIX.lng, capturedAt: Date.UTC(2026, 10, 28, 12, 0, 0) };
@@ -422,6 +503,7 @@ function appWiringChecks() {
   const L = loadSession();
   await storeChecks(L);
   await controllerChecks(L);
+  await failedSignOutChecks(L);
   await adapterChecks();
   appWiringChecks();
   console.log(`OK: 0037 live-session checks passed (${pass} assertions).`);

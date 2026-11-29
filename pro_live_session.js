@@ -22,12 +22,16 @@
 //   server decides whether it is still valid.
 // - Stop, revoke, sign-out, account switch, job end, not_found,
 //   tracking_not_active and session_stopped delete the stored id.
-// - Sign-out: stop({}) (about 3 s, one retry) before signOut().
+// - Sign-out: stop({}) (about 3 s, one retry) before signOut(). If both fail,
+//   stop({}) keeps retrying until the sign-out completes (or a Resume tap).
+// - A failed sign-out never restarts sharing: the ids are already deleted, so
+//   the still-signed-in Pro sees Resume, and only that tap opens a session.
 
 const HAVEN_LIVE_SESSION_KEY_PREFIX = "haven.live.v1.";
 const HAVEN_LIVE_SESSION_IOS_ACCESS = 3; // kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 const HAVEN_LIVE_START_RETRY_MS = [2000, 5000, 10000, 30000]; // then stays at 30 s
 const HAVEN_LIVE_STOP_RETRY_MS = [2000, 5000, 10000, 30000, 60000]; // then stays at 60 s
+const HAVEN_LIVE_CALL_TIMEOUT_MS = 15000; // one start / resume / stop call, then it counts as a brief outage
 const HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS = 3000;
 const HAVEN_LIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -155,7 +159,15 @@ function havenCreateLiveSessionController(deps) {
   function clearStart() { if (startTimer != null) { clearTimer(startTimer); startTimer = null; } startFails = 0; }
   function clearStop() { if (stopTimer != null) { clearTimer(stopTimer); stopTimer = null; } stopFails = 0; stopToken++; }
   function forget() { sessionId = null; }
-  const safe = async (p) => { try { return (await p) || { state: "retry" }; } catch (e) { return { state: "retry" }; } };
+  // Every start / resume / stop answer within 15 s, or it counts as a brief
+  // outage: one call that never answers must not hold up the queue (a Resume
+  // tap waits behind a pending stop).
+  const safe = (p) => new Promise(resolve => {
+    let done = false, timer = null;
+    const finish = r => { if (done) return; done = true; if (timer != null) clearTimer(timer); resolve(r || { state: "retry" }); };
+    timer = setTimer(() => { timer = null; finish({ state: "retry" }); }, HAVEN_LIVE_CALL_TIMEOUT_MS);
+    Promise.resolve(p).then(finish, () => finish({ state: "retry" }));
+  });
 
   // A refusal that ends this job's sharing for good (no Resume).
   function endedBy(error) { return error === "not_found" || error === "tracking_not_active"; }
@@ -308,7 +320,14 @@ function havenCreateLiveSessionController(deps) {
         new Promise(r => setTimer(() => r({ state: "retry" }), HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS)),
       ]);
       const first = await serial(once);
-      if (first.state === "retry") await serial(once);
+      if (first.state !== "retry") return;
+      const second = await serial(once);
+      // Neither stop({}) was confirmed. If signOut() then fails too, this Pro is
+      // still signed in: keep retrying stop({}) with the usual backoff, so an
+      // explicit "Stop sharing" (whose own retries were cancelled above) still
+      // ends on the server. A successful sign-out (setUser(null)), another user
+      // or a Resume tap cancels it. Never starts anything.
+      if (second.state === "retry") runStop(null, user, stopToken);
     },
     // The id to send with, only while sharing this job.
     sessionFor(job) {

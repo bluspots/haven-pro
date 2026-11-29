@@ -2482,6 +2482,7 @@ const HAVEN_LIVE_SESSION_KEY_PREFIX = "haven.live.v1.";
 const HAVEN_LIVE_SESSION_IOS_ACCESS = 3;
 const HAVEN_LIVE_START_RETRY_MS = [2e3, 5e3, 1e4, 3e4];
 const HAVEN_LIVE_STOP_RETRY_MS = [2e3, 5e3, 1e4, 3e4, 6e4];
+const HAVEN_LIVE_CALL_TIMEOUT_MS = 15e3;
 const HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS = 3e3;
 const HAVEN_LIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HAVEN_LIVE_STARTING = "Turning on location sharing…";
@@ -2637,13 +2638,20 @@ function havenCreateLiveSessionController(deps) {
   function forget() {
     sessionId = null;
   }
-  const safe = async (p) => {
-    try {
-      return await p || { state: "retry" };
-    } catch (e) {
-      return { state: "retry" };
-    }
-  };
+  const safe = (p) => new Promise((resolve) => {
+    let done = false, timer = null;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      if (timer != null) clearTimer(timer);
+      resolve(r || { state: "retry" });
+    };
+    timer = setTimer(() => {
+      timer = null;
+      finish({ state: "retry" });
+    }, HAVEN_LIVE_CALL_TIMEOUT_MS);
+    Promise.resolve(p).then(finish, () => finish({ state: "retry" }));
+  });
   function endedBy(error) {
     return error === "not_found" || error === "tracking_not_active";
   }
@@ -2839,7 +2847,9 @@ function havenCreateLiveSessionController(deps) {
         new Promise((r) => setTimer(() => r({ state: "retry" }), HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS))
       ]);
       const first = await serial(once);
-      if (first.state === "retry") await serial(once);
+      if (first.state !== "retry") return;
+      const second = await serial(once);
+      if (second.state === "retry") runStop(null, user, stopToken);
     },
     // The id to send with, only while sharing this job.
     sessionFor(job) {

@@ -912,7 +912,7 @@ export default function HavenProApp() {
       const msg = "Couldn't sign out. Please try again.";
       setAuthNotice(msg);
       showToast(msg);
-      setLiveRestartTick(t => t + 1); // still signed in: sharing and the watch start again
+      setLiveRestartTick(t => t + 1); // still signed in: the foreground watch returns; sharing does not (ids were deleted, so only the Resume tap opens a session)
       return;
     }
     setAuthNotice("");
