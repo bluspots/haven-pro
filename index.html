@@ -603,45 +603,17 @@ async function claimJobOnSupabase(job) {
     if (res.status === 409) {
       return { ok: false, conflict: true, reason: "conflict" };
     }
-    if (res.ok) {
-      let rows = [];
-      try {
-        rows = await res.json();
-      } catch {
-        rows = [];
-      }
-      const list = Array.isArray(rows) ? rows : rows && typeof rows === "object" ? [rows] : [];
-      const landed = list.some(
-        (r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase() && r.status === "en_route" && String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
-      );
-      if (landed) {
-        const row = list.find((r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
-        return { ok: true, mode: "rpc", row: row || null };
-      }
-      return { ok: false, reason: "already_claimed" };
-    }
-  } catch (e) {
-  }
-  try {
-    const updUrl = `${cfg.url}/rest/v1/jobs?id=eq.${encodeURIComponent(job.id)}&status=eq.posted&pro_id=is.null`;
-    const res = await fetch(updUrl, {
-      method: "PATCH",
-      headers: {
-        apikey: actor.headers.apikey,
-        Authorization: actor.headers.Authorization,
-        "Content-Type": "application/json",
-        // Return the updated row so we can distinguish 0-row updates deterministically.
-        "Accept": "application/json",
-        "Prefer": "return=representation"
-      },
-      body: JSON.stringify({ status: "en_route", pro_id: actor.proId, accepted_at: (/* @__PURE__ */ new Date()).toISOString() })
-    });
-    if (res.status === 409) {
-      return { ok: false, conflict: true, reason: "conflict" };
-    }
     if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      return { ok: false, reason: `update_failed:${res.status}:${text}` };
+      if (res.status === 404) return { ok: false, reason: "claim_unavailable" };
+      let err = null;
+      try {
+        err = await res.json();
+      } catch (e) {
+        err = null;
+      }
+      const code = err && typeof err === "object" ? err.code : null;
+      if (code === "P0002" || res.status === 403) return { ok: false, reason: "already_claimed" };
+      return { ok: false, reason: "claim_failed:" + res.status };
     }
     let rows = [];
     try {
@@ -649,12 +621,17 @@ async function claimJobOnSupabase(job) {
     } catch {
       rows = [];
     }
-    if (Array.isArray(rows) && rows.length > 0) {
-      return { ok: true, mode: "update", row: rows[0] || null };
+    const list = Array.isArray(rows) ? rows : rows && typeof rows === "object" ? [rows] : [];
+    const landed = list.some(
+      (r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase() && r.status === "en_route" && String(r.pro_id || "").toLowerCase() === String(actor.proId).toLowerCase()
+    );
+    if (landed) {
+      const row = list.find((r) => r && String(r.id).toLowerCase() === String(job.id).toLowerCase());
+      return { ok: true, mode: "rpc", row: row || null };
     }
     return { ok: false, reason: "already_claimed" };
   } catch (e) {
-    return { ok: false, reason: "network_error" };
+    return { ok: false, reason: "network" };
   }
 }
 const WORK_AFTER_ARRIVAL_STATUSES = /* @__PURE__ */ new Set([
@@ -835,6 +812,17 @@ async function patchJobArrivedOnSupabase(job) {
     return { ok: false, reason: "network_error" };
   }
 }
+function havenJobWriteRefusal(status, text) {
+  if (status !== 403) return null;
+  let message = null;
+  try {
+    const b = JSON.parse(text || "");
+    if (b && typeof b.message === "string" && b.message.trim()) message = b.message.trim();
+  } catch (e) {
+    message = null;
+  }
+  return { refused: true, message };
+}
 const WORK_STATUS_FROM = {
   diagnosing: ["arrived"],
   in_progress: ["arrived", "diagnosing", "materials_approved"]
@@ -870,6 +858,8 @@ async function patchJobWorkStatusOnSupabase(job, toStatus, extraFields) {
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       console.warn(`Supabase ${toStatus} PATCH failed`, res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: `update_failed:${res.status}:${text}` };
     }
     let rows = [];
@@ -913,6 +903,8 @@ async function patchJobCompleteOnSupabase(job) {
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       console.warn("Supabase complete PATCH failed", res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: `update_failed:${res.status}:${text}` };
     }
     let rows = [];
@@ -967,7 +959,10 @@ async function bestEffortPatchMaterialsRequested(job, cleanItems, totalCost) {
       body: JSON.stringify(body)
     });
     if (!res.ok) {
-      console.warn("Supabase materials request PATCH failed", res.status, await res.text());
+      const text = await res.text().catch(() => "");
+      console.warn("Supabase materials request PATCH failed", res.status, text);
+      const refusal = havenJobWriteRefusal(res.status, text);
+      if (refusal) return { ok: false, reason: "refused", message: refusal.message };
       return { ok: false, reason: "update_failed" };
     }
     let rows = [];
@@ -3459,6 +3454,8 @@ function HavenProApp() {
       setAccountStatus("signed_in");
     }
   }
+  const reloadActiveJobsRef = useRef(null);
+  reloadActiveJobsRef.current = reloadActiveJobs;
   useEffect(() => {
     if (getSupabaseConfig() && authSession && authSession.id) {
       reloadActiveJobs();
@@ -3952,6 +3949,12 @@ function HavenProApp() {
     }
     toggleSection(name);
   }
+  function showJobWriteRefusal(result, fallback) {
+    const m = result && typeof result.message === "string" ? result.message : "";
+    const text = /reimbursement cannot exceed/i.test(m) ? "The receipt is more than the customer approved. Reimbursement can't be more than the approved materials amount." : /only be completed from in_progress/i.test(m) ? "This job isn't in progress, so it can't be completed yet." : /start diagnosing/i.test(m) ? "Diagnosis can only start after you arrive, on a job that needs diagnosis." : /finished; its status cannot change/i.test(m) ? "This job is already finished." : /goes backward/i.test(m) ? "This step isn't allowed from the job's current stage." : /only the customer can approve or decline|only the pro can request|materials estimate can only change/i.test(m) ? "The customer still has to answer the current materials request." : fallback;
+    showToast(text);
+    if (reloadActiveJobsRef.current) reloadActiveJobsRef.current();
+  }
   async function acceptJob(job) {
     if (hasBlockingActiveJob(activeJobs)) {
       showToast("Finish your current job to accept another.");
@@ -3978,7 +3981,7 @@ function HavenProApp() {
           if (result.conflict) {
             showToast("Finish your current job to accept another.");
           } else if (result.reason === "already_claimed") {
-            showToast("This job was just taken by another pro.");
+            showToast("This job is no longer available.");
           } else {
             showToast("Unable to claim this job right now.");
           }
@@ -4049,7 +4052,8 @@ function HavenProApp() {
       if (isBackendClaimedJob(afterGate)) {
         const result = await patchJobWorkStatusOnSupabase(afterGate, toStatus);
         if (!result.ok) {
-          showToast(failToast);
+          if (result.reason === "refused") showJobWriteRefusal(result, "This step isn't allowed for this job right now.");
+          else showToast(failToast);
           return;
         }
       }
@@ -4102,7 +4106,8 @@ function HavenProApp() {
     if (isBackendJob) {
       const synced = await bestEffortPatchMaterialsRequested(current, cleanItems, totalCost);
       if (!synced || !synced.ok) {
-        showToast("Couldn't send the materials request. Try again.");
+        if (synced && synced.reason === "refused") showJobWriteRefusal(synced, "This materials request can't be sent for this job.");
+        else showToast("Couldn't send the materials request. Try again.");
         return;
       }
     }
@@ -4158,7 +4163,8 @@ function HavenProApp() {
         const extraFields = Number.isFinite(reimbursedCents) && reimbursedCents >= 0 ? { materials_reimbursed_cents: reimbursedCents } : void 0;
         const result = await patchJobWorkStatusOnSupabase(current, "in_progress", extraFields);
         if (!result.ok) {
-          showToast("Couldn't submit the receipt. Try again.");
+          if (result.reason === "refused") showJobWriteRefusal(result, "This receipt can't be submitted for this job.");
+          else showToast("Couldn't submit the receipt. Try again.");
           return;
         }
       }
@@ -4231,7 +4237,8 @@ function HavenProApp() {
       if (isBackendClaimedJob(job)) {
         const result = await patchJobCompleteOnSupabase(job);
         if (!result.ok) {
-          showToast("Couldn't complete the job. Try again.");
+          if (result.reason === "refused") showJobWriteRefusal(result, "This job can't be completed right now.");
+          else showToast("Couldn't complete the job. Try again.");
           return;
         }
       }

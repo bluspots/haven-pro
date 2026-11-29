@@ -1280,6 +1280,8 @@ export default function HavenProApp() {
       setAccountStatus("signed_in");
     }
   }
+  const reloadActiveJobsRef = useRef(null);
+  reloadActiveJobsRef.current = reloadActiveJobs; // 0037 not_found: refetch the job
   useEffect(() => {
     if (getSupabaseConfig() && authSession && authSession.id) {
       reloadActiveJobs();
@@ -1809,6 +1811,20 @@ export default function HavenProApp() {
      App connection here, it's simulated: auto-resolves after a short
      delay, weighted toward approval, and every simulated resolution says
      so explicitly in its toast rather than pretending to be real. ── */
+  // A job write the server refused on purpose (havenJobWriteRefusal): say why in
+  // plain words and re-read the job, so the screen shows where it really is.
+  function showJobWriteRefusal(result, fallback) {
+    const m = result && typeof result.message === "string" ? result.message : "";
+    const text = /reimbursement cannot exceed/i.test(m) ? "The receipt is more than the customer approved. Reimbursement can't be more than the approved materials amount."
+      : /only be completed from in_progress/i.test(m) ? "This job isn't in progress, so it can't be completed yet."
+      : /start diagnosing/i.test(m) ? "Diagnosis can only start after you arrive, on a job that needs diagnosis."
+      : /finished; its status cannot change/i.test(m) ? "This job is already finished."
+      : /goes backward/i.test(m) ? "This step isn't allowed from the job's current stage."
+      : /only the customer can approve or decline|only the pro can request|materials estimate can only change/i.test(m) ? "The customer still has to answer the current materials request."
+      : fallback;
+    showToast(text);
+    if (reloadActiveJobsRef.current) reloadActiveJobsRef.current();
+  }
   async function acceptJob(job) {
     // Local/SIM guard — block when any active job exists across en_route/materials_requested/etc.
     if (hasBlockingActiveJob(activeJobs)) {
@@ -1835,7 +1851,7 @@ export default function HavenProApp() {
             // Backend enforced one-active (or similar) — keep message crisp
             showToast("Finish your current job to accept another.");
           } else if (result.reason === "already_claimed") {
-            showToast("This job was just taken by another pro.");
+            showToast("This job is no longer available.");
           } else {
             showToast("Unable to claim this job right now.");
           }
@@ -1918,7 +1934,8 @@ export default function HavenProApp() {
       if (isBackendClaimedJob(afterGate)) {
         const result = await patchJobWorkStatusOnSupabase(afterGate, toStatus);
         if (!result.ok) {
-          showToast(failToast);
+          if (result.reason === "refused") showJobWriteRefusal(result, "This step isn't allowed for this job right now.");
+          else showToast(failToast);
           return;
         }
       }
@@ -1970,7 +1987,8 @@ export default function HavenProApp() {
     if (isBackendJob) {
       const synced = await bestEffortPatchMaterialsRequested(current, cleanItems, totalCost);
       if (!synced || !synced.ok) {
-        showToast("Couldn't send the materials request. Try again.");
+        if (synced && synced.reason === "refused") showJobWriteRefusal(synced, "This materials request can't be sent for this job.");
+        else showToast("Couldn't send the materials request. Try again.");
         return;
       }
     }
@@ -2032,7 +2050,8 @@ export default function HavenProApp() {
           : undefined;
         const result = await patchJobWorkStatusOnSupabase(current, "in_progress", extraFields);
         if (!result.ok) {
-          showToast("Couldn't submit the receipt. Try again.");
+          if (result.reason === "refused") showJobWriteRefusal(result, "This receipt can't be submitted for this job.");
+          else showToast("Couldn't submit the receipt. Try again.");
           return;
         }
       }
@@ -2118,7 +2137,8 @@ export default function HavenProApp() {
       if (isBackendClaimedJob(job)) {
         const result = await patchJobCompleteOnSupabase(job);
         if (!result.ok) {
-          showToast("Couldn't complete the job. Try again.");
+          if (result.reason === "refused") showJobWriteRefusal(result, "This job can't be completed right now.");
+          else showToast("Couldn't complete the job. Try again.");
           return;
         }
       }
