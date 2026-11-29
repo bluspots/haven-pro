@@ -720,43 +720,135 @@ async function fetchAssignedJobDestination(jobId) {
     return { state: "error", error: "network" };
   }
 }
-async function sendProLiveLocation(jobId, fix) {
+async function sendProLiveLocation(jobId, sessionId, fix) {
   const cfg = getSupabaseConfig();
   if (!cfg || !looksLikeUuid(jobId)) return { state: "stop", error: "not_found" };
+  if (!looksLikeUuid(sessionId)) return { state: "stop", error: "session_required" };
   const actor = await resolveHavenJobWriteAuth(cfg);
   if (!actor.ok || actor.mode !== "session") return { state: "stop", error: "not_authenticated" };
-  const body = { p_job_id: jobId, p_lat: fix.lat, p_lng: fix.lng };
+  const body = { p_job_id: jobId, p_session_id: sessionId, p_lat: fix.lat, p_lng: fix.lng };
   if (typeof fix.capturedAt === "number" && Number.isFinite(fix.capturedAt)) body.p_captured_at = new Date(fix.capturedAt).toISOString();
-  let res;
+  const res = await havenLiveRpcPost(cfg, actor, "pro_update_live_location", body);
+  if (res.thrown) return { state: "retry" };
+  return havenMapLiveSendResponse(res.response, res.body);
+}
+async function havenLiveRpcPost(cfg, actor, name, body) {
+  const url = `${cfg.url}/rest/v1/rpc/${name}`;
+  const post = async (authorization) => {
+    const headers = {
+      apikey: actor.headers.apikey,
+      Authorization: authorization,
+      "Content-Type": "application/json",
+      Accept: "application/json"
+    };
+    return typeof havenUseNativeHttp === "function" && havenUseNativeHttp() ? await havenNativeHttpPost(url, headers, body) : await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+  };
+  const readBody = async (r) => {
+    try {
+      return await r.json();
+    } catch (e) {
+      return void 0;
+    }
+  };
+  let res, parsed;
   try {
-    res = await fetch(`${cfg.url}/rest/v1/rpc/pro_update_live_location`, {
-      method: "POST",
-      headers: {
-        apikey: actor.headers.apikey,
-        Authorization: actor.headers.Authorization,
-        "Content-Type": "application/json",
-        Accept: "application/json"
-      },
-      body: JSON.stringify(body)
-    });
+    res = await post(actor.headers.Authorization);
   } catch (e) {
-    return { state: "retry" };
+    return { thrown: true };
   }
+  parsed = await readBody(res);
+  const lostSignIn = res.status === 401 || res.status === 200 && parsed && parsed.ok === false && parsed.error === "not_authenticated";
+  if (lostSignIn) {
+    const refreshed = await havenRefreshSessionForLive(HAVEN_LIVE_REFRESH_TIMEOUT_MS);
+    if (!refreshed.ok) return refreshed.definitive ? { response: { status: 401, ok: false }, body: void 0 } : { thrown: true };
+    try {
+      res = await post(`Bearer ${refreshed.token}`);
+    } catch (e) {
+      return { thrown: true };
+    }
+    parsed = await readBody(res);
+  }
+  return { response: res, body: parsed };
+}
+async function havenLiveSessionCall(name, jobId) {
+  const cfg = getSupabaseConfig();
+  if (!cfg) return { state: "refused", error: "not_configured" };
+  if (jobId != null && !looksLikeUuid(jobId)) return { state: "refused", error: "not_found" };
+  const actor = await resolveHavenJobWriteAuth(cfg);
+  if (!actor.ok || actor.mode !== "session") return { state: "refused", error: "not_authenticated" };
+  const res = await havenLiveRpcPost(cfg, actor, name, jobId == null ? {} : { p_job_id: jobId });
+  if (res.thrown) return { state: "retry" };
+  const r = res.response, out = res.body;
+  if (r.status === 401 || r.status === 403) return { state: "refused", error: "not_authenticated" };
+  if (r.status >= 500 || r.status === 408) return { state: "retry" };
+  if (!r.ok) {
+    const code = out && typeof out === "object" ? out.code : null;
+    if (code === "40P01" || code === "40001") return { state: "retry" };
+    return { state: "refused", error: "http_" + r.status };
+  }
+  if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
+  if (out.ok === true) {
+    const sid = typeof out.session_id === "string" && looksLikeUuid(out.session_id) ? out.session_id.toLowerCase() : null;
+    if ((name === "pro_start_live_location" || name === "pro_resume_live_location") && !sid) return { state: "retry" };
+    return { state: "ok", sessionId: sid, stopped: out.stopped === true };
+  }
+  if (out.ok === false && typeof out.error === "string" && out.error) return { state: "refused", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
+  return { state: "retry" };
+}
+const proStartLiveLocation = (jobId) => havenLiveSessionCall("pro_start_live_location", jobId);
+const proResumeLiveLocation = (jobId) => havenLiveSessionCall("pro_resume_live_location", jobId);
+const proStopLiveLocation = (jobId) => havenLiveSessionCall("pro_stop_live_location", jobId == null ? null : jobId);
+const HAVEN_LIVE_REFRESH_TIMEOUT_MS = 1e4;
+async function havenRefreshSessionForLive(timeoutMs) {
+  const client = getHavenSupabaseClient();
+  if (!client || !client.auth || typeof client.auth.refreshSession !== "function") return { ok: false, definitive: true };
+  let timer = null;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+  });
+  try {
+    const out = await Promise.race([client.auth.refreshSession(), timeout]);
+    if (out && out.timedOut) return { ok: false, definitive: false };
+    const err = out && out.error;
+    if (err) {
+      const st = Number(err.status);
+      const definitive = st === 400 || st === 401 || st === 403 || err.name === "AuthSessionMissingError";
+      return { ok: false, definitive };
+    }
+    const session = out && out.data ? out.data.session : null;
+    if (session && typeof session.access_token === "string" && session.access_token) {
+      rememberHavenSession(session);
+      return { ok: true, token: session.access_token.trim() };
+    }
+    return { ok: false, definitive: true };
+  } catch (e) {
+    return { ok: false, definitive: false };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+async function havenMapLiveSendResponse(res, parsed) {
   if (res.status === 401 || res.status === 403) return { state: "stop", error: "not_authenticated" };
   if (res.status === 429) return { state: "rate_limited", retryAfterS: null };
   if (res.status >= 500 || res.status === 408) return { state: "retry" };
-  if (!res.ok) return { state: "stop", error: "http_" + res.status };
-  let out = null;
-  try {
-    out = await res.json();
-  } catch (e) {
-    out = null;
+  if (!res.ok) {
+    const code = parsed && typeof parsed === "object" ? parsed.message : null;
+    return { state: "stop", error: code === "session_required" ? "session_required" : "http_" + res.status };
+  }
+  let out = parsed;
+  if (out === void 0 && typeof res.json === "function") {
+    try {
+      out = await res.json();
+    } catch (e) {
+      out = null;
+    }
   }
   if (!out || typeof out !== "object" || Array.isArray(out)) return { state: "retry" };
   if (out.ok === true) return { state: "ok" };
   if (out.ok !== false || typeof out.error !== "string" || !out.error) return { state: "retry" };
   if (out.error === "rate_limited") return { state: "rate_limited", retryAfterS: out.retry_after_s };
-  return { state: "stop", error: out.error };
+  if (out.error === "invalid_point") return { state: "skip" };
+  return { state: "stop", error: out.error, reason: typeof out.reason === "string" ? out.reason : null };
 }
 async function fetchAssignedJobStatus(jobId) {
   const cfg = getSupabaseConfig();
@@ -2262,7 +2354,7 @@ const HAVEN_LIVE_STOPPED = "Your location isn't being shared with this customer 
 function havenLiveShareEligible(job, backendConfigured) {
   return !!backendConfigured && !!job && !!job.backendClaimed && job.status === "en_route" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(job.id || ""));
 }
-function havenLiveFix(pos) {
+function havenLiveFix(pos, nowMs) {
   const c = pos && pos.coords;
   if (!c) return null;
   const lat = c.latitude, lng = c.longitude;
@@ -2271,6 +2363,7 @@ function havenLiveFix(pos) {
   if (lat === 0 && lng === 0) return null;
   if (typeof c.accuracy === "number" && (!Number.isFinite(c.accuracy) || c.accuracy > HAVEN_LIVE_MAX_ACCURACY_M)) return null;
   const t = typeof pos.timestamp === "number" && Number.isFinite(pos.timestamp) ? pos.timestamp : null;
+  if (t != null && typeof nowMs === "number" && nowMs - t > HAVEN_LIVE_MAX_FIX_AGE_MS) return null;
   return { lat, lng, capturedAt: t };
 }
 function havenMetersBetween(a, b) {
@@ -2285,6 +2378,7 @@ function havenCreateLiveSender(jobId, deps) {
   const clearTimer = deps.clearTimer || ((id) => clearTimeout(id));
   let latest = null, lastSent = null, lastSentAt = 0, lastAttemptAt = 0, holdUntil = 0;
   let inFlight = false, stopped = false, timer = null, sentCount = 0, failStreak = 0;
+  let inFlightDone = null;
   function schedule(ms) {
     if (timer != null) clearTimer(timer);
     timer = setTimer(() => {
@@ -2292,7 +2386,7 @@ function havenCreateLiveSender(jobId, deps) {
       pump();
     }, Math.max(0, ms));
   }
-  function stop(code) {
+  function stop(code, res) {
     if (stopped) return;
     stopped = true;
     latest = null;
@@ -2301,7 +2395,7 @@ function havenCreateLiveSender(jobId, deps) {
       clearTimer(timer);
       timer = null;
     }
-    if (code && typeof deps.onStop === "function") deps.onStop(code);
+    if (code && typeof deps.onStop === "function") deps.onStop(code, res || null);
   }
   function pump() {
     if (stopped || inFlight || !latest) return;
@@ -2323,10 +2417,11 @@ function havenCreateLiveSender(jobId, deps) {
       return;
     }
     if (latest.receivedAt != null && t - latest.receivedAt > HAVEN_LIVE_MAX_FIX_AGE_MS) return;
+    if (latest.capturedAt != null && t - latest.capturedAt > HAVEN_LIVE_MAX_FIX_AGE_MS) return;
     const fix = latest;
     inFlight = true;
     lastAttemptAt = t;
-    Promise.resolve().then(() => deps.send(jobId, fix)).then((res) => res, () => ({ state: "retry" })).then((res) => {
+    inFlightDone = Promise.resolve().then(() => deps.send(jobId, fix)).then((res) => res, () => ({ state: "retry" })).then((res) => {
       inFlight = false;
       if (stopped) return;
       const r = res || { state: "retry" };
@@ -2340,8 +2435,10 @@ function havenCreateLiveSender(jobId, deps) {
         const s = Number(r.retryAfterS);
         holdUntil = now() + 1e3 * (Number.isFinite(s) && s > 0 ? s : HAVEN_LIVE_RATE_LIMIT_DEFAULT_S);
         lastAttemptAt = 0;
+      } else if (r.state === "skip") {
+        if (latest === fix) latest = null;
       } else if (r.state === "stop") {
-        stop(r.error || "stopped");
+        stop(r.error || "stopped", r);
         return;
       } else {
         holdUntil = now() + HAVEN_LIVE_RETRY_WAITS_MS[Math.min(failStreak, HAVEN_LIVE_RETRY_WAITS_MS.length - 1)];
@@ -2356,13 +2453,22 @@ function havenCreateLiveSender(jobId, deps) {
     // A raw device position (GeolocationPosition-like). Bad fixes are ignored.
     onPosition(pos) {
       if (stopped) return;
-      const f = havenLiveFix(pos);
+      const f = havenLiveFix(pos, now());
       if (!f) return;
       latest = { lat: f.lat, lng: f.lng, capturedAt: f.capturedAt, receivedAt: now() };
       pump();
     },
     stop() {
       stop(null);
+    },
+    // Resolves once the send in progress (if any) has finished, or after
+    // timeoutMs, whichever is first. Never rejects. Used at sign-out.
+    idle(timeoutMs) {
+      if (!inFlight || !inFlightDone) return Promise.resolve();
+      const wait = typeof timeoutMs === "number" ? timeoutMs : 3e3;
+      return Promise.race([inFlightDone.then(() => {
+      }, () => {
+      }), new Promise((r) => setTimer(r, wait))]);
     },
     isStopped() {
       return stopped;
@@ -2371,6 +2477,686 @@ function havenCreateLiveSender(jobId, deps) {
       return sentCount;
     }
   };
+}
+const HAVEN_LIVE_SESSION_KEY_PREFIX = "haven.live.v1.";
+const HAVEN_LIVE_SESSION_IOS_ACCESS = 3;
+const HAVEN_LIVE_START_RETRY_MS = [2e3, 5e3, 1e4, 3e4];
+const HAVEN_LIVE_STOP_RETRY_MS = [2e3, 5e3, 1e4, 3e4, 6e4];
+const HAVEN_LIVE_CALL_TIMEOUT_MS = 15e3;
+const HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS = 3e3;
+const HAVEN_LIVE_SESSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const HAVEN_LIVE_STARTING = "Turning on location sharing…";
+const HAVEN_LIVE_OFF = "Location sharing is off. The customer can't see where you are.";
+const HAVEN_LIVE_EXPIRED = "Location sharing stopped because no location was sent for 30 minutes.";
+const HAVEN_LIVE_RESUME_FAILED = "Couldn't turn location sharing back on. Check your connection and try again.";
+const HAVEN_LIVE_RESUME_LABEL = "Resume location sharing";
+const HAVEN_LIVE_STOP_LABEL = "Stop sharing";
+function havenLiveSessionId(v) {
+  const s = typeof v === "string" ? v.trim().toLowerCase() : "";
+  return HAVEN_LIVE_SESSION_UUID.test(s) ? s : null;
+}
+function havenLiveSessionKey(userId, jobId) {
+  const u = havenLiveSessionId(userId), j = havenLiveSessionId(jobId);
+  return u && j ? HAVEN_LIVE_SESSION_KEY_PREFIX + u + "." + j : null;
+}
+function havenLiveSessionUserPrefix(userId) {
+  const u = havenLiveSessionId(userId);
+  return u ? HAVEN_LIVE_SESSION_KEY_PREFIX + u + "." : null;
+}
+function havenCreateLiveSessionStore(plugin) {
+  const mem = /* @__PURE__ */ new Map();
+  const native = plugin && typeof plugin.internalSetItem === "function" ? plugin : null;
+  async function nGet(key) {
+    const out = await native.internalGetItem({ prefixedKey: key, sync: false });
+    return out && typeof out.data === "string" ? out.data : null;
+  }
+  async function nKeys(prefix) {
+    const out = await native.internalGetPrefixedKeys({ prefix, sync: false });
+    return out && Array.isArray(out.keys) ? out.keys.filter((k) => typeof k === "string") : [];
+  }
+  async function nRemove(key) {
+    await native.internalRemoveItem({ prefixedKey: key, sync: false });
+  }
+  async function allKeys(prefix) {
+    let keys = [];
+    if (native) {
+      try {
+        keys = await nKeys(prefix);
+      } catch (e) {
+        keys = [];
+      }
+    }
+    mem.forEach((v, k) => {
+      if (k.startsWith(prefix) && !keys.includes(k)) keys.push(k);
+    });
+    return keys;
+  }
+  async function removeKey(key) {
+    mem.delete(key);
+    if (native) {
+      try {
+        await nRemove(key);
+      } catch (e) {
+      }
+    }
+  }
+  return {
+    kind: native ? "secure" : "memory",
+    async get(userId, jobId) {
+      const key = havenLiveSessionKey(userId, jobId);
+      if (!key) return null;
+      if (mem.has(key)) return mem.get(key);
+      if (!native) return null;
+      try {
+        return havenLiveSessionId(await nGet(key));
+      } catch (e) {
+        return null;
+      }
+    },
+    async set(userId, jobId, sessionId) {
+      const key = havenLiveSessionKey(userId, jobId), sid = havenLiveSessionId(sessionId);
+      if (!key || !sid) return false;
+      if (native) {
+        try {
+          await native.internalSetItem({ prefixedKey: key, data: sid, sync: false, access: HAVEN_LIVE_SESSION_IOS_ACCESS });
+          mem.delete(key);
+          return true;
+        } catch (e) {
+        }
+      }
+      mem.set(key, sid);
+      return true;
+    },
+    async remove(userId, jobId) {
+      const key = havenLiveSessionKey(userId, jobId);
+      if (key) await removeKey(key);
+    },
+    // Job ids with a stored session for this user.
+    async jobsForUser(userId) {
+      const prefix = havenLiveSessionUserPrefix(userId);
+      if (!prefix) return [];
+      return (await allKeys(prefix)).map((k) => k.slice(prefix.length)).filter((j) => !!havenLiveSessionId(j));
+    },
+    async removeAllForUser(userId) {
+      const prefix = havenLiveSessionUserPrefix(userId);
+      if (!prefix) return;
+      for (const k of await allKeys(prefix)) await removeKey(k);
+    },
+    // Account switch / a new sign-in: entries of any other user are deleted unread.
+    async removeAllExcept(userId) {
+      const keep = havenLiveSessionUserPrefix(userId);
+      for (const k of await allKeys(HAVEN_LIVE_SESSION_KEY_PREFIX)) if (!keep || !k.startsWith(keep)) await removeKey(k);
+    }
+  };
+}
+function havenCreateLiveSessionController(deps) {
+  const d = deps || {};
+  const setTimer = d.setTimer || ((fn, ms) => setTimeout(fn, ms));
+  const clearTimer = d.clearTimer || ((id) => clearTimeout(id));
+  const store = d.store || havenCreateLiveSessionStore(null);
+  let gen = 0;
+  let userId = null, jobId = null, phase = "idle", reason = null, sessionId = null;
+  let claimedJobId = null;
+  let startTimer = null, startFails = 0;
+  let stopTimer = null, stopFails = 0, stopToken = 0;
+  let queue = Promise.resolve();
+  function emit() {
+    if (typeof d.onChange === "function") {
+      try {
+        d.onChange({ jobId, phase, reason });
+      } catch (e) {
+      }
+    }
+  }
+  function set(p, r) {
+    phase = p;
+    reason = r || null;
+    emit();
+  }
+  function serial(fn) {
+    const run = queue.then(fn, fn);
+    queue = run.then(() => {
+    }, () => {
+    });
+    return run;
+  }
+  function clearStart() {
+    if (startTimer != null) {
+      clearTimer(startTimer);
+      startTimer = null;
+    }
+    startFails = 0;
+  }
+  function clearStop() {
+    if (stopTimer != null) {
+      clearTimer(stopTimer);
+      stopTimer = null;
+    }
+    stopFails = 0;
+    stopToken++;
+  }
+  function forget() {
+    sessionId = null;
+  }
+  const safe = (p) => new Promise((resolve) => {
+    let done = false, timer = null;
+    const finish = (r) => {
+      if (done) return;
+      done = true;
+      if (timer != null) clearTimer(timer);
+      resolve(r || { state: "retry" });
+    };
+    timer = setTimer(() => {
+      timer = null;
+      finish({ state: "retry" });
+    }, HAVEN_LIVE_CALL_TIMEOUT_MS);
+    Promise.resolve(p).then(finish, () => finish({ state: "retry" }));
+  });
+  function endedBy(error) {
+    return error === "not_found" || error === "tracking_not_active";
+  }
+  async function runStart(myGen, job) {
+    const res = await serial(() => safe(d.start(job)));
+    if (myGen !== gen || phase !== "starting" || jobId !== job) {
+      return;
+    }
+    if (res.state === "ok" && havenLiveSessionId(res.sessionId)) {
+      clearStart();
+      sessionId = havenLiveSessionId(res.sessionId);
+      await store.set(userId, job, sessionId);
+      if (myGen !== gen) return;
+      set("sharing", "started");
+      return;
+    }
+    if (res.state === "refused") {
+      clearStart();
+      if (endedBy(res.error)) {
+        set("ended", res.error);
+        if (res.error === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job);
+        return;
+      }
+      if (res.error === "session_stopped") {
+        set("off", "stopped");
+        return;
+      }
+      set(res.error === "not_authenticated" ? "ended" : "off", res.error || "refused");
+      return;
+    }
+    const wait = HAVEN_LIVE_START_RETRY_MS[Math.min(startFails, HAVEN_LIVE_START_RETRY_MS.length - 1)];
+    startFails++;
+    startTimer = setTimer(() => {
+      startTimer = null;
+      if (myGen === gen && phase === "starting" && jobId === job) runStart(myGen, job);
+    }, wait);
+  }
+  function runStop(job, user, token) {
+    serial(() => safe(d.stop(job))).then((res) => {
+      if (token !== stopToken || user !== userId) return;
+      if (res.state === "ok" || res.state === "refused" && res.error !== "not_authenticated") {
+        stopFails = 0;
+        return;
+      }
+      const wait = HAVEN_LIVE_STOP_RETRY_MS[Math.min(stopFails, HAVEN_LIVE_STOP_RETRY_MS.length - 1)];
+      stopFails++;
+      stopTimer = setTimer(() => {
+        stopTimer = null;
+        if (token === stopToken && user === userId) runStop(job, user, token);
+      }, wait);
+    });
+  }
+  function leaveJob() {
+    const job = jobId, user = userId;
+    gen++;
+    clearStart();
+    forget();
+    if (claimedJobId === job) claimedJobId = null;
+    if (user && job) store.remove(user, job);
+  }
+  return {
+    // The signed-in user (null when signed out). Another user: everything of the
+    // old one is dropped, and entries of other users are deleted unread.
+    setUser(next) {
+      const u = havenLiveSessionId(next);
+      if (u === userId) return;
+      gen++;
+      clearStart();
+      clearStop();
+      forget();
+      userId = u;
+      jobId = null;
+      claimedJobId = null;
+      set("idle");
+      if (u) store.removeAllExcept(u);
+    },
+    // This device's claim succeeded (Driving to Job). Call before the job shows as en_route.
+    claimSucceeded(job) {
+      const j = havenLiveSessionId(job);
+      if (!j || !userId) return;
+      claimedJobId = j;
+      if (jobId === j && (phase === "checking" || phase === "off" || phase === "idle")) {
+        const myGen = ++gen;
+        clearStart();
+        set("starting");
+        runStart(myGen, j);
+      }
+    },
+    // The en-route, backend-claimed job of this Pro (or null).
+    setJob(next) {
+      const j = havenLiveSessionId(next);
+      if (j === jobId) return;
+      if (jobId) leaveJob();
+      jobId = j;
+      if (!j || !userId) {
+        set("idle");
+        return;
+      }
+      const myGen = ++gen;
+      if (claimedJobId === j) {
+        claimedJobId = null;
+        set("starting");
+        runStart(myGen, j);
+        return;
+      }
+      set("checking");
+      const user = userId;
+      store.get(user, j).then((sid) => {
+        if (myGen !== gen || jobId !== j || user !== userId || phase !== "checking") return;
+        if (sid) {
+          sessionId = sid;
+          set("sharing", "restored");
+        } else set("off", "no_session");
+      });
+    },
+    // The update loop ended with a refusal (pro_live_location.js onStop).
+    senderStopped(code, res) {
+      if (!jobId || phase !== "sharing") return;
+      const job = jobId;
+      forget();
+      if (code === "not_authenticated") {
+        set("ended", "not_authenticated");
+        return;
+      }
+      store.remove(userId, job);
+      if (endedBy(code)) {
+        set("ended", code);
+        if (code === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job);
+        return;
+      }
+      const expired = code === "session_stopped" && res && res.reason === "expired";
+      set("off", expired ? "expired" : code === "session_stopped" ? "stopped" : code || "stopped");
+    },
+    // "Stop sharing" tap (kind "explicit") or permission revoked (kind "permission").
+    stopSharing(kind) {
+      if (!jobId || !userId) return;
+      if (phase === "ended" || phase === "idle") return;
+      const job = jobId, user = userId;
+      gen++;
+      clearStart();
+      clearStop();
+      if (claimedJobId === job) claimedJobId = null;
+      forget();
+      store.remove(user, job);
+      set("off", kind === "permission" ? "permission" : "explicit");
+      runStop(job, user, stopToken);
+    },
+    // The explicit "Resume location sharing" tap. Nothing else calls this.
+    resumeTap() {
+      if (!jobId || !userId || phase !== "off") return false;
+      const job = jobId, user = userId, myGen = ++gen;
+      clearStart();
+      clearStop();
+      set("resuming");
+      serial(() => safe(d.resume(job))).then(async (res) => {
+        if (myGen !== gen || jobId !== job || user !== userId || phase !== "resuming") return;
+        if (res.state === "ok" && havenLiveSessionId(res.sessionId)) {
+          sessionId = havenLiveSessionId(res.sessionId);
+          await store.set(user, job, sessionId);
+          if (myGen !== gen) return;
+          set("sharing", "resumed");
+          return;
+        }
+        if (res.state === "refused" && endedBy(res.error)) {
+          set("ended", res.error);
+          if (res.error === "not_found" && typeof d.onNotFound === "function") d.onNotFound(job);
+          return;
+        }
+        if (res.state === "refused" && res.error === "not_authenticated") {
+          set("ended", "not_authenticated");
+          return;
+        }
+        set("off", "resume_failed");
+      });
+      return true;
+    },
+    // Sign-out (contract §2): forget and delete this user's ids, then stop({})
+    // (about 3 s, one retry on a brief outage). Resolves either way: a failed stop
+    // never blocks sign-out.
+    async signOut() {
+      const user = userId;
+      gen++;
+      clearStart();
+      clearStop();
+      forget();
+      jobId = null;
+      claimedJobId = null;
+      set("idle");
+      if (!user) return;
+      await store.removeAllForUser(user);
+      const once = () => Promise.race([
+        safe(d.stop(null)),
+        new Promise((r) => setTimer(() => r({ state: "retry" }), HAVEN_LIVE_SIGNOUT_STOP_TIMEOUT_MS))
+      ]);
+      const first = await serial(once);
+      if (first.state !== "retry") return;
+      const second = await serial(once);
+      if (second.state === "retry") runStop(null, user, stopToken);
+    },
+    // The id to send with, only while sharing this job.
+    sessionFor(job) {
+      const j = havenLiveSessionId(job);
+      return phase === "sharing" && j && j === jobId ? sessionId : null;
+    },
+    snapshot() {
+      return { jobId, phase, reason };
+    },
+    storeKind() {
+      return store.kind;
+    }
+  };
+}
+const HAVEN_NATIVE_SPIKE_DIAGNOSTICS = false;
+const HAVEN_NATIVE_HTTP_TIMEOUT_MS = 1e4;
+const HAVEN_NATIVE_NOTIFICATION_TITLE = "Haven Pro";
+const HAVEN_NATIVE_NOTIFICATION_TEXT = "Sharing your location with this customer until you arrive.";
+function havenCapacitor() {
+  try {
+    return typeof window !== "undefined" && window.Capacitor ? window.Capacitor : null;
+  } catch (e) {
+    return null;
+  }
+}
+function havenIsNativeApp() {
+  const C = havenCapacitor();
+  try {
+    return !!(C && typeof C.isNativePlatform === "function" && C.isNativePlatform());
+  } catch (e) {
+    return false;
+  }
+}
+function havenNativePlatform() {
+  const C = havenCapacitor();
+  try {
+    return C && typeof C.getPlatform === "function" ? C.getPlatform() : "web";
+  } catch (e) {
+    return "web";
+  }
+}
+const havenNativePluginCache = {};
+function havenNativePlugin(name) {
+  const C = havenCapacitor();
+  if (!C) return null;
+  if (havenNativePluginCache[name]) return havenNativePluginCache[name];
+  let p = null;
+  try {
+    p = typeof C.registerPlugin === "function" ? C.registerPlugin(name) : C.Plugins && C.Plugins[name] || null;
+  } catch (e) {
+    p = null;
+  }
+  havenNativePluginCache[name] = p;
+  return p;
+}
+function havenNewLiveDiag() {
+  return {
+    fixes: 0,
+    fixesHidden: 0,
+    sends: 0,
+    sendsHidden: 0,
+    ok: 0,
+    okHidden: 0,
+    retry: 0,
+    rateLimited: 0,
+    stopped: null,
+    lastFixAt: null,
+    lastOkAt: null,
+    maxOkGapS: 0,
+    maxOkGapHiddenS: 0,
+    lastResult: null,
+    watchErrors: 0,
+    startedAt: null
+  };
+}
+const havenLiveDiag = havenNewLiveDiag();
+function havenAppHidden() {
+  try {
+    return typeof document !== "undefined" && document.visibilityState === "hidden";
+  } catch (e) {
+    return false;
+  }
+}
+function havenDiagReset() {
+  Object.assign(havenLiveDiag, havenNewLiveDiag(), { startedAt: Date.now() });
+}
+function havenDiagFix() {
+  havenLiveDiag.fixes++;
+  if (havenAppHidden()) havenLiveDiag.fixesHidden++;
+  havenLiveDiag.lastFixAt = Date.now();
+}
+function havenDiagWrapSend(send) {
+  return async function(jobId, fix) {
+    const hidden = havenAppHidden();
+    havenLiveDiag.sends++;
+    if (hidden) havenLiveDiag.sendsHidden++;
+    const r = await send(jobId, fix);
+    const s = r && r.state;
+    havenLiveDiag.lastResult = s === "stop" ? "stop:" + (r.error || "") : s || "none";
+    if (s === "ok") {
+      const now = Date.now();
+      if (havenLiveDiag.lastOkAt) {
+        const gap = Math.round((now - havenLiveDiag.lastOkAt) / 1e3);
+        if (gap > havenLiveDiag.maxOkGapS) havenLiveDiag.maxOkGapS = gap;
+        if (hidden && gap > havenLiveDiag.maxOkGapHiddenS) havenLiveDiag.maxOkGapHiddenS = gap;
+      }
+      havenLiveDiag.ok++;
+      if (hidden) havenLiveDiag.okHidden++;
+      havenLiveDiag.lastOkAt = now;
+    } else if (s === "retry") havenLiveDiag.retry++;
+    else if (s === "rate_limited") havenLiveDiag.rateLimited++;
+    else if (s === "stop") havenLiveDiag.stopped = r.error || "stop";
+    return r;
+  };
+}
+function havenDiagClock(t) {
+  if (!t) return "—";
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function havenDiagLines() {
+  const g = havenLiveDiag;
+  return [
+    "Native: " + havenNativePlatform() + " · started " + havenDiagClock(g.startedAt),
+    "Positions received: " + g.fixes + " (" + g.fixesHidden + " while in background)",
+    "Sends: " + g.sends + " (" + g.sendsHidden + " in background) · accepted " + g.ok + " (" + g.okHidden + " in background)",
+    "Retries " + g.retry + " · rate-limited " + g.rateLimited + " · watch errors " + g.watchErrors + (g.stopped ? " · stopped: " + g.stopped : ""),
+    "Last position " + havenDiagClock(g.lastFixAt) + " · last accepted " + havenDiagClock(g.lastOkAt) + " · last result " + (g.lastResult || "—"),
+    "Longest gap between accepted sends: " + g.maxOkGapS + " s (in background: " + g.maxOkGapHiddenS + " s)"
+  ];
+}
+async function havenNativeHttpPost(url, headers, bodyObject) {
+  const http = havenNativePlugin("CapacitorHttp");
+  if (!http || typeof http.request !== "function") throw new Error("native http unavailable");
+  const r = await http.request({
+    url,
+    method: "POST",
+    headers,
+    data: bodyObject,
+    connectTimeout: HAVEN_NATIVE_HTTP_TIMEOUT_MS,
+    readTimeout: HAVEN_NATIVE_HTTP_TIMEOUT_MS
+  });
+  const status = Number(r && r.status) || 0;
+  let data = r ? r.data : null;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch (e) {
+      data = void 0;
+    }
+  }
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => {
+      if (data === void 0) throw new SyntaxError("not json");
+      return data;
+    }
+  };
+}
+function havenUseNativeHttp() {
+  return havenIsNativeApp() && !!havenNativePlugin("CapacitorHttp");
+}
+const HAVEN_NATIVE_NOTIFICATIONS_OFF_TEXT = "Notifications are off for Haven Pro, so you won't see the “Sharing your location” notification. Your location is still shared with this customer until you arrive.";
+let havenNativeNotificationsOff = false;
+const havenNativeNotificationsListeners = /* @__PURE__ */ new Set();
+function havenNativeNotificationsAreOff() {
+  return havenNativeNotificationsOff;
+}
+function havenOnNativeNotificationsChange(fn) {
+  havenNativeNotificationsListeners.add(fn);
+  return () => havenNativeNotificationsListeners.delete(fn);
+}
+function havenSetNativeNotificationsOff(off) {
+  const v = !!off;
+  if (v === havenNativeNotificationsOff) return;
+  havenNativeNotificationsOff = v;
+  havenNativeNotificationsListeners.forEach((fn) => {
+    try {
+      fn(v);
+    } catch (e) {
+    }
+  });
+}
+async function havenEnsureAndroidNotifications(notifications) {
+  if (!notifications || typeof notifications.checkPermissions !== "function") return;
+  try {
+    let st = await notifications.checkPermissions();
+    if (st && st.display !== "granted" && st.display !== "denied" && typeof notifications.requestPermissions === "function") {
+      st = await notifications.requestPermissions();
+    }
+    havenSetNativeNotificationsOff(!(st && st.display === "granted"));
+  } catch (e) {
+  }
+}
+function havenCreateNativeLocationApi(deps) {
+  const bg = deps.backgroundGeolocation, geo = deps.geolocation, platform = deps.platform, notifications = deps.notifications;
+  let seq = 0;
+  const watches = /* @__PURE__ */ new Map();
+  function toPosition(loc) {
+    return { coords: { latitude: loc.latitude, longitude: loc.longitude, accuracy: loc.accuracy }, timestamp: typeof loc.time === "number" && Number.isFinite(loc.time) ? loc.time : null };
+  }
+  function start(id, onPos, onErr) {
+    const w = watches.get(id);
+    const fail = (code) => {
+      if (!w.cleared && typeof onErr === "function") onErr({ code });
+    };
+    (async () => {
+      if (platform === "ios" && geo && typeof geo.requestPermissions === "function") {
+        try {
+          const st = await geo.requestPermissions({ permissions: ["location"] });
+          if (st && st.location === "denied") {
+            havenLiveDiag.watchErrors++;
+            return fail(1);
+          }
+        } catch (e) {
+          havenLiveDiag.watchErrors++;
+          return fail(1);
+        }
+      }
+      if (w.cleared) return;
+      if (platform === "android") await havenEnsureAndroidNotifications(notifications);
+      if (w.cleared) return;
+      let pluginId;
+      try {
+        pluginId = await bg.addWatcher({
+          backgroundTitle: HAVEN_NATIVE_NOTIFICATION_TITLE,
+          backgroundMessage: HAVEN_NATIVE_NOTIFICATION_TEXT,
+          requestPermissions: platform !== "ios",
+          stale: false,
+          distanceFilter: 0
+        }, (loc, err) => {
+          if (w.cleared) return;
+          if (err) {
+            havenLiveDiag.watchErrors++;
+            return fail(err.code === "NOT_AUTHORIZED" ? 1 : 2);
+          }
+          if (loc) onPos(toPosition(loc));
+        });
+      } catch (e) {
+        havenLiveDiag.watchErrors++;
+        return fail(e && e.code === "NOT_AUTHORIZED" ? 1 : 2);
+      }
+      w.pluginId = pluginId;
+      if (w.cleared) {
+        try {
+          await bg.removeWatcher({ id: pluginId });
+        } catch (e) {
+        }
+      }
+    })();
+  }
+  return {
+    watchPosition(onPos, onErr) {
+      const id = ++seq;
+      watches.set(id, { pluginId: null, cleared: false });
+      start(id, onPos, onErr);
+      return id;
+    },
+    clearWatch(id) {
+      const w = watches.get(id);
+      if (!w) return;
+      w.cleared = true;
+      watches.delete(id);
+      if (w.pluginId != null) {
+        try {
+          bg.removeWatcher({ id: w.pluginId });
+        } catch (e) {
+        }
+      }
+    },
+    activeCount() {
+      return watches.size;
+    }
+  };
+}
+let havenNativeLocationApiInstance = null;
+function havenLocationApi(opts) {
+  if (havenIsNativeApp() && !(opts && opts.background === false)) {
+    const bg = havenNativePlugin("BackgroundGeolocation");
+    if (bg && typeof bg.addWatcher === "function") {
+      if (!havenNativeLocationApiInstance) {
+        havenNativeLocationApiInstance = havenCreateNativeLocationApi({ backgroundGeolocation: bg, geolocation: havenNativePlugin("Geolocation"), notifications: havenNativePlugin("LocalNotifications"), platform: havenNativePlatform() });
+      }
+      return havenNativeLocationApiInstance;
+    }
+  }
+  try {
+    return typeof navigator !== "undefined" && navigator.geolocation ? navigator.geolocation : null;
+  } catch (e) {
+    return null;
+  }
+}
+function HavenLiveDiagPanel(props) {
+  const h = React.createElement;
+  const [, setTick] = React.useState(0);
+  React.useEffect(() => {
+    const id = setInterval(() => setTick((t) => t + 1), 1e3);
+    return () => clearInterval(id);
+  }, []);
+  return h(
+    "div",
+    { "data-testid": "live-diag", style: { marginBottom: 12, padding: "10px 12px", borderRadius: 12, border: "1px dashed " + props.T.bd, background: props.T.w, fontFamily: "ui-monospace, Menlo, monospace", fontSize: 11, lineHeight: 1.5, color: props.T.ts } },
+    h("div", { style: { fontWeight: 700, color: props.T.tx } }, "Background test (spike build only)"),
+    havenDiagLines().map((l, i) => h("div", { key: i }, l))
+  );
 }
 const AVATAR_OPTIONS = ["👷", "👷‍♀️", "🧑‍🔧", "👨‍🔧", "👩‍🔧"];
 const RADIUS_OPTIONS = [5, 10, 15, 25, 50];
@@ -3087,6 +3873,23 @@ function HavenProApp() {
     if (signOutInFlight.current || authBusy || !authSession) return;
     signOutInFlight.current = true;
     setAuthBusy(true);
+    const sender = liveSenderRef.current;
+    try {
+      stopLiveSharing();
+    } catch (e) {
+    }
+    try {
+      endLocationWatch();
+    } catch (e) {
+    }
+    try {
+      if (sender && typeof sender.idle === "function") await sender.idle(3e3);
+    } catch (e) {
+    }
+    try {
+      await liveSessionRef.current.signOut();
+    } catch (e) {
+    }
     let result;
     try {
       result = await havenAuthSignOut();
@@ -3101,6 +3904,7 @@ function HavenProApp() {
       const msg = "Couldn't sign out. Please try again.";
       setAuthNotice(msg);
       showToast(msg);
+      setLiveRestartTick((t) => t + 1);
       return;
     }
     setAuthNotice("");
@@ -3459,6 +4263,8 @@ function HavenProApp() {
       setAccountStatus("signed_in");
     }
   }
+  const reloadActiveJobsRef = useRef(null);
+  reloadActiveJobsRef.current = reloadActiveJobs;
   useEffect(() => {
     if (getSupabaseConfig() && authSession && authSession.id) {
       reloadActiveJobs();
@@ -3754,11 +4560,28 @@ function HavenProApp() {
   }, [activeJobs]);
   const liveSenderRef = useRef(null);
   const lastPositionRef = useRef(null);
-  const liveStoppedJobRef = useRef(null);
+  const [liveRestartTick, setLiveRestartTick] = useState(0);
+  const [liveSession, setLiveSession] = useState({ jobId: null, phase: "idle", reason: null });
+  const liveSessionRef = useRef(null);
+  if (liveSessionRef.current == null) {
+    liveSessionRef.current = havenCreateLiveSessionController({
+      store: havenCreateLiveSessionStore(havenIsNativeApp() ? havenNativePlugin("SecureStorage") : null),
+      start: proStartLiveLocation,
+      resume: proResumeLiveLocation,
+      stop: proStopLiveLocation,
+      onChange: (snap) => setLiveSession(snap),
+      onNotFound: () => {
+        if (reloadActiveJobsRef.current) reloadActiveJobsRef.current();
+      }
+    });
+  }
+  const [nativeNotificationsOff, setNativeNotificationsOff] = useState(havenNativeNotificationsAreOff());
+  useEffect(() => havenOnNativeNotificationsChange(setNativeNotificationsOff), []);
   const [liveShare, setLiveShare] = useState({ jobId: null, state: "off" });
   const [locationDenied, setLocationDenied] = useState(false);
   const liveShareJob = authSession ? activeJobs.find((j) => havenLiveShareEligible(j, !!getSupabaseConfig())) : null;
   const liveShareJobId = liveShareJob ? String(liveShareJob.id) : null;
+  const liveUserId = authSession ? authSession.id || null : null;
   function stopLiveSharing() {
     if (liveSenderRef.current) {
       liveSenderRef.current.stop();
@@ -3767,48 +4590,68 @@ function HavenProApp() {
     setLiveShare({ jobId: null, state: "off" });
   }
   useEffect(() => {
-    if (!liveShareJobId) {
-      liveStoppedJobRef.current = null;
+    const ctl = liveSessionRef.current;
+    ctl.setUser(liveUserId);
+    ctl.setJob(liveShareJobId);
+  }, [liveUserId, liveShareJobId, liveRestartTick]);
+  const liveSessionId = liveShareJobId ? liveSessionRef.current.sessionFor(liveShareJobId) : null;
+  useEffect(() => {
+    if (!liveShareJobId || !liveSessionId || locationDenied) {
       stopLiveSharing();
       return;
     }
-    if (locationDenied) {
-      stopLiveSharing();
-      return;
-    }
-    if (liveStoppedJobRef.current === liveShareJobId) return;
-    if (liveSenderRef.current && liveSenderRef.current.jobId === liveShareJobId) return;
+    const cur = liveSenderRef.current;
+    if (cur && cur.jobId === liveShareJobId && cur.sessionId === liveSessionId) return;
     stopLiveSharing();
-    const sender = havenCreateLiveSender(liveShareJobId, {
-      send: sendProLiveLocation,
-      onStop: () => {
-        liveStoppedJobRef.current = liveShareJobId;
+    if (HAVEN_NATIVE_SPIKE_DIAGNOSTICS) havenDiagReset();
+    const sid = liveSessionId, jid = liveShareJobId;
+    const send = (jobId, fix) => sendProLiveLocation(jobId, sid, fix);
+    const sender = havenCreateLiveSender(jid, {
+      send: HAVEN_NATIVE_SPIKE_DIAGNOSTICS ? havenDiagWrapSend(send) : send,
+      onStop: (code, res) => {
         if (liveSenderRef.current === sender) liveSenderRef.current = null;
-        setLiveShare({ jobId: liveShareJobId, state: "stopped" });
+        setLiveShare({ jobId: jid, state: "stopped" });
+        liveSessionRef.current.senderStopped(code, res);
       }
     });
+    sender.sessionId = sid;
     liveSenderRef.current = sender;
-    setLiveShare({ jobId: liveShareJobId, state: "sharing" });
+    setLiveShare({ jobId: jid, state: "sharing" });
     const last = lastPositionRef.current;
     if (last && typeof last.timestamp === "number" && Date.now() - last.timestamp < 3e4) sender.onPosition(last);
-  }, [liveShareJobId, locationDenied]);
+  }, [liveShareJobId, liveSessionId, locationDenied, liveRestartTick]);
   useEffect(() => () => {
     if (liveSenderRef.current) liveSenderRef.current.stop();
   }, []);
   const locationWatchRef = useRef(null);
+  const locationGeoRef = useRef(null);
   function endLocationWatch() {
-    if (locationWatchRef.current != null && navigator.geolocation) navigator.geolocation.clearWatch(locationWatchRef.current);
+    const geo = locationGeoRef.current;
+    if (locationWatchRef.current != null && geo) geo.clearWatch(locationWatchRef.current);
     locationWatchRef.current = null;
+    locationGeoRef.current = null;
     lastPositionRef.current = null;
     setProLiveLocation(null);
   }
   const signedInId = authSession ? authSession.id || "signed-in" : null;
+  const wantBackgroundLocation = !!liveShareJobId && !locationDenied && liveSession.jobId === liveShareJobId && (liveSession.phase === "starting" || liveSession.phase === "resuming" || liveSession.phase === "sharing");
   useEffect(() => {
-    if (!signedInId || !activeJobs.some((j) => j.status === "en_route") || !navigator.geolocation) return;
-    const watchId = navigator.geolocation.watchPosition(
+    if (!locationDenied || typeof document === "undefined") return void 0;
+    const onVisible = () => {
+      if (document.visibilityState !== "hidden") setLocationDenied(false);
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [locationDenied]);
+  const hasEnRouteJob = activeJobs.some((j) => j.status === "en_route");
+  useEffect(() => {
+    const geo = havenLocationApi({ background: wantBackgroundLocation });
+    if (!signedInId || locationDenied || !hasEnRouteJob || !geo) return;
+    const watchId = geo.watchPosition(
       (pos) => {
         if (locationWatchRef.current !== watchId) return;
         lastPositionRef.current = pos;
+        if (HAVEN_NATIVE_SPIKE_DIAGNOSTICS) havenDiagFix();
         setLocationDenied(false);
         setProLiveLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude });
         if (liveSenderRef.current) liveSenderRef.current.onPosition(pos);
@@ -3821,6 +4664,10 @@ function HavenProApp() {
             liveSenderRef.current.stop();
             liveSenderRef.current = null;
           }
+          liveSessionRef.current.stopSharing("permission");
+          geo.clearWatch(watchId);
+          locationWatchRef.current = null;
+          locationGeoRef.current = null;
           lastPositionRef.current = null;
           setLiveShare({ jobId: null, state: "off" });
           setLocationDenied(true);
@@ -3829,14 +4676,16 @@ function HavenProApp() {
       { enableHighAccuracy: true, maximumAge: 1e4, timeout: 1e4 }
     );
     locationWatchRef.current = watchId;
+    locationGeoRef.current = geo;
     return () => {
       if (locationWatchRef.current === watchId) {
-        navigator.geolocation.clearWatch(watchId);
+        geo.clearWatch(watchId);
         locationWatchRef.current = null;
+        locationGeoRef.current = null;
         lastPositionRef.current = null;
       }
     };
-  }, [activeJobs, signedInId]);
+  }, [hasEnRouteJob, signedInId, wantBackgroundLocation, locationDenied, liveRestartTick]);
   useEffect(() => {
     if (typeof window === "undefined" || typeof document === "undefined") return;
     let armed = false, timer = null;
@@ -3991,6 +4840,7 @@ function HavenProApp() {
           return;
         }
         backendClaimed = true;
+        liveSessionRef.current.claimSucceeded(job.id);
       } finally {
         setAcceptingJobId(null);
       }
@@ -4774,20 +5624,70 @@ function HavenProApp() {
   function liveShareNotice(job) {
     if (!havenLiveShareEligible(job, !!getSupabaseConfig())) return null;
     const id = String(job.id);
-    const noGeo = typeof navigator === "undefined" || !navigator.geolocation;
-    const text = locationDenied || noGeo ? HAVEN_LIVE_NO_PERMISSION : liveShare.jobId === id && liveShare.state === "stopped" ? HAVEN_LIVE_STOPPED : HAVEN_LIVE_NOTICE;
-    const sharing = text === HAVEN_LIVE_NOTICE;
-    return /* @__PURE__ */ React.createElement(
+    const noGeo = !havenLocationApi();
+    const ls = liveSession.jobId === id ? liveSession : { phase: "checking", reason: null };
+    const senderStopped = liveShare.jobId === id && liveShare.state === "stopped";
+    let state, text;
+    if (locationDenied || noGeo) {
+      state = "no-permission";
+      text = HAVEN_LIVE_NO_PERMISSION;
+    } else if (ls.phase === "sharing" && !senderStopped) {
+      state = "sharing";
+      text = HAVEN_LIVE_NOTICE;
+    } else if (ls.phase === "starting" || ls.phase === "resuming" || ls.phase === "checking") {
+      state = "starting";
+      text = HAVEN_LIVE_STARTING;
+    } else if (ls.phase === "off") {
+      state = "off";
+      text = ls.reason === "expired" ? HAVEN_LIVE_EXPIRED : ls.reason === "resume_failed" ? HAVEN_LIVE_RESUME_FAILED : HAVEN_LIVE_OFF;
+    } else {
+      state = "stopped";
+      text = HAVEN_LIVE_STOPPED;
+    }
+    const sharing = state === "sharing";
+    const canResume = ls.phase === "off" && !locationDenied && !noGeo;
+    const linkBtn = { border: "none", background: "transparent", padding: "6px 0 0", fontSize: 13, fontWeight: 800, fontFamily: FONT, cursor: "pointer", textDecoration: "underline" };
+    const notice = /* @__PURE__ */ React.createElement(
       "div",
       {
         "data-testid": "live-share-notice",
-        "data-live-state": sharing ? "sharing" : text === HAVEN_LIVE_STOPPED ? "stopped" : "no-permission",
+        "data-live-state": state,
         role: "status",
-        style: { display: "flex", alignItems: "center", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }
+        style: { display: "flex", alignItems: "flex-start", gap: 10, padding: "12px 14px", marginBottom: 12, borderRadius: 14, background: sharing ? T.pgt : T.w, border: sharing ? "none" : `1px solid ${T.bd}` }
       },
-      /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true", style: { fontSize: 16 } }, sharing ? "📡" : "⚠️"),
-      /* @__PURE__ */ React.createElement("span", { style: { fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 } }, text)
+      /* @__PURE__ */ React.createElement("span", { "aria-hidden": "true", style: { fontSize: 16 } }, sharing ? "📡" : state === "starting" ? "⏳" : "⚠️"),
+      /* @__PURE__ */ React.createElement("span", { style: { display: "flex", flexDirection: "column", alignItems: "flex-start" } }, /* @__PURE__ */ React.createElement("span", { style: { fontSize: 13, fontWeight: 700, color: sharing ? T.pgd : T.tx, fontFamily: FONT, lineHeight: 1.35 } }, text), sharing && /* @__PURE__ */ React.createElement(
+        "button",
+        {
+          type: "button",
+          "data-testid": "live-share-stop",
+          onClick: () => liveSessionRef.current.stopSharing("explicit"),
+          style: { ...linkBtn, color: T.pgd }
+        },
+        HAVEN_LIVE_STOP_LABEL
+      ))
     );
+    const resume = canResume ? /* @__PURE__ */ React.createElement(
+      "button",
+      {
+        type: "button",
+        "data-testid": "live-share-resume",
+        onClick: () => liveSessionRef.current.resumeTap(),
+        style: { width: "100%", padding: "13px 16px", marginTop: -4, marginBottom: 12, borderRadius: 14, border: "none", background: T.pg, color: "#fff", fontSize: 15, fontWeight: 800, fontFamily: FONT, cursor: "pointer" }
+      },
+      HAVEN_LIVE_RESUME_LABEL
+    ) : null;
+    const notifWarn = sharing && nativeNotificationsOff ? /* @__PURE__ */ React.createElement(
+      "div",
+      {
+        "data-testid": "live-share-notifications-off",
+        role: "status",
+        style: { padding: "10px 14px", marginTop: -6, marginBottom: 12, borderRadius: 12, background: T.w, border: `1px solid ${T.bd}`, fontSize: 12.5, fontWeight: 600, color: T.tx, fontFamily: FONT, lineHeight: 1.35 }
+      },
+      HAVEN_NATIVE_NOTIFICATIONS_OFF_TEXT
+    ) : null;
+    if (!(HAVEN_NATIVE_SPIKE_DIAGNOSTICS && havenIsNativeApp())) return /* @__PURE__ */ React.createElement(React.Fragment, null, notice, resume, notifWarn);
+    return /* @__PURE__ */ React.createElement(React.Fragment, null, notice, resume, notifWarn, /* @__PURE__ */ React.createElement(HavenLiveDiagPanel, { T, font: FONT }));
   }
   function formatElapsed(ms) {
     const totalSec = Math.max(0, Math.floor(ms / 1e3));
